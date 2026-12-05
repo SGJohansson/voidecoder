@@ -1,0 +1,4 @@
+__pycache__/
+*.part.mkv
+*.part.mp4
+*.log

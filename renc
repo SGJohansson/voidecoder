@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+# voidecoder / renc - batch AV1 re-encoder for screen/game recordings.
+# Uses the Intel Arc GPU (QSV) and, when it pays off, the CPU (SVT-AV1) in parallel.
+# https://github.com/SGJohansson/voidecoder  -  MIT licence
+"""renc - re-encode recordings to compact AV1 without dropping below the source's quality.
+
+usage: renc [options] INPUT... OUTDIR
+       renc --info INPUT...
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".flv", ".m4v"}
+ENCODED_RE = re.compile(r"-encoded-\d{4}\.\d{2}\.\d{2}-\d{4}$")
+
+# ---------------------------------------------------------------------------
+# Presets
+#
+# Quality is defined RELATIVE TO THE SOURCE: target_db is the minimum SSIM (in dB,
+# -10*log10(1-SSIM)) the re-encode must keep against the original, measured on
+# sample clips before the real encode. The q values are only starting guesses
+# for that search (calibrated on AMD ReLive 1440p60 recordings).
+#   SSIM dB 24.5 ~ 0.9965 (visually transparent), 22.5 ~ 0.9944, 20 ~ 0.990
+# ---------------------------------------------------------------------------
+PRESETS = {
+    "hog": dict(
+        name="hög", desc="high quality / larger files, visually transparent",
+        target_db=23.0, qsv_preset="veryslow", qsv_q=20, svt_preset=7, svt_crf=24,
+        qsv_fps=160, svt_fps=28),
+    "medel": dict(
+        name="medel", desc="balanced, roughly half the size of hög",
+        target_db=21.0, qsv_preset="slow", qsv_q=25, svt_preset=8, svt_crf=30,
+        qsv_fps=260, svt_fps=40),
+    "snabb": dict(
+        name="snabb", desc="fast / small, visible softening on fine detail",
+        target_db=18.5, qsv_preset="veryfast", qsv_q=30, svt_preset=10, svt_crf=37,
+        qsv_fps=385, svt_fps=80),
+}
+TIER_ORDER = ["snabb", "medel", "hog"]
+ALIASES = {
+    "hog": "hog", "hög": "hog", "high": "hog", "hi": "hog", "h": "hog", "stor": "hog",
+    "medel": "medel", "medium": "medel", "mid": "medel", "m": "medel", "sparsam": "medel",
+    "snabb": "snabb", "fast": "snabb", "low": "snabb", "lo": "snabb", "s": "snabb", "låg": "snabb", "lag": "snabb",
+    "auto": "auto",
+}
+# How much quality one bit buys in each source codec, relative to AV1 (used by auto).
+CODEC_EFF = {"av1": 1.0, "vp9": 0.85, "hevc": 0.8, "h264": 0.55}
+REF_PIXELS_PER_SEC = 2560 * 1440  # fps figures in PRESETS are for 1440p
+
+HDR_TRC = {"smpte2084", "arib-std-b67"}
+
+LOCK = threading.Lock()
+IO_LOCK = threading.Lock()        # one bulk copy to/from spinning disks at a time
+STOP = threading.Event()
+LOGF = None
+
+
+def log(msg, lane=None):
+    ts = dt.datetime.now().strftime("%H:%M:%S")
+    line = f"{ts} {'[' + lane + '] ' if lane else ''}{msg}"
+    with LOCK:
+        print(line, flush=True)
+        if LOGF:
+            LOGF.write(line + "\n")
+            LOGF.flush()
+
+
+def die(msg, code=2):
+    print(f"renc: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+DEBUG = bool(os.environ.get("VOIDECODER_DEBUG"))
+
+
+def dbg(cmd):
+    if DEBUG:
+        log("$ " + " ".join(f"'{c}'" if (" " in c or ";" in c) else c for c in cmd))
+
+
+def run(cmd, **kw):
+    dbg(cmd)
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, **kw)
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+
+
+def human_time(s):
+    s = int(max(0, s))
+    h, r = divmod(s, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+# ---------------------------------------------------------------------------
+# Naming
+# ---------------------------------------------------------------------------
+_TRANSLIT = {"ß": "ss", "æ": "ae", "Æ": "AE", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D",
+             "ł": "l", "Ł": "L", "þ": "th", "Þ": "TH", "œ": "oe", "Œ": "OE", "&": ".and."}
+
+
+def detox(name):
+    """detox-style safe name, but whitespace becomes '.' instead of '_'."""
+    s = "".join(_TRANSLIT.get(c, c) for c in name)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.encode("ascii", "ignore").decode()
+    s = re.sub(r"\s+", ".", s)
+    s = re.sub(r"[^A-Za-z0-9._-]", "-", s)
+    s = re.sub(r"([._-])[._-]+", r"\1", s)
+    s = s.strip(".-_")
+    return s or "video"
+
+
+def output_name(src: Path, outdir: Path, ext: str):
+    base = detox(src.stem)
+    date = dt.date.today().strftime("%Y.%m.%d")
+    for _ in range(100):
+        cand = outdir / f"{base}-encoded-{date}-{random.randint(0, 9999):04d}{ext}"
+        if not cand.exists():
+            return cand
+    die(f"could not find a free output name for {src}")
+
+
+# ---------------------------------------------------------------------------
+# Media analysis
+# ---------------------------------------------------------------------------
+def fraction(s):
+    try:
+        a, b = s.split("/")
+        return float(a) / float(b) if float(b) else 0.0
+    except Exception:
+        try:
+            return float(s)
+        except Exception:
+            return 0.0
+
+
+class Media:
+    def __init__(self, path: Path):
+        self.path = path
+        r = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)])
+        if r.returncode != 0:
+            raise RuntimeError(f"ffprobe failed: {r.stderr.strip()[:200]}")
+        j = json.loads(r.stdout)
+        fmt = j.get("format", {})
+        streams = j.get("streams", [])
+        vids = [s for s in streams if s.get("codec_type") == "video"
+                and not s.get("disposition", {}).get("attached_pic")]
+        if not vids:
+            raise RuntimeError("no video stream")
+        v = vids[0]
+        self.v = v
+        self.codec = v.get("codec_name", "?")
+        self.width = int(v.get("width", 0))
+        self.height = int(v.get("height", 0))
+        self.fps = fraction(v.get("avg_frame_rate", "0/1")) or fraction(v.get("r_frame_rate", "0/1"))
+        self.pix_fmt = v.get("pix_fmt", "")
+        self.bitdepth = 10 if ("10" in self.pix_fmt or "12" in self.pix_fmt) else 8
+        self.primaries = v.get("color_primaries", "")
+        self.trc = v.get("color_transfer", "")
+        self.matrix = v.get("color_space", "")
+        self.range = v.get("color_range", "")
+        self.duration = float(fmt.get("duration") or v.get("duration") or 0)
+        self.size = int(fmt.get("size") or path.stat().st_size)
+        self.n_audio = sum(1 for s in streams if s.get("codec_type") == "audio")
+        self.sub_codecs = [s.get("codec_name", "") for s in streams if s.get("codec_type") == "subtitle"]
+        self.n_subs = len(self.sub_codecs)
+        audio_bps = sum(int(s.get("bit_rate") or 0) for s in streams if s.get("codec_type") == "audio")
+        vbr = int(v.get("bit_rate") or 0)
+        if not vbr:
+            tot = int(fmt.get("bit_rate") or 0) or (self.size * 8 / self.duration if self.duration else 0)
+            vbr = max(0, tot - audio_bps)
+        self.vbitrate = vbr
+        self.hdr = self.trc in HDR_TRC
+
+    @property
+    def pixel_rate(self):
+        return self.width * self.height * (self.fps or 60)
+
+    @property
+    def work(self):
+        """frames*pixels, the unit we measure speed in"""
+        return self.pixel_rate * self.duration
+
+    def bpp(self):
+        """bits per pixel per frame, normalised to AV1 efficiency"""
+        if not self.pixel_rate:
+            return 0
+        return self.vbitrate / self.pixel_rate * CODEC_EFF.get(self.codec, 0.4)
+
+    def describe(self):
+        rng = "HDR (" + self.trc + ")" if self.hdr else "SDR"
+        return (f"{self.codec} {self.width}x{self.height} {self.fps:.3f}fps {self.pix_fmt} "
+                f"{self.vbitrate / 1e6:.1f} Mbit/s {rng} {human_time(self.duration)} "
+                f"{self.n_audio} audio")
+
+
+def auto_tier(m: Media):
+    """Pick the cheapest tier whose quality class is >= the source's.
+
+    A source that spends many bits per pixel (like AMD ReLive at 44 Mbit/s) holds
+    fine detail that only 'hög' keeps; a lean source has nothing for 'hög' to keep."""
+    b = m.bpp()
+    if b >= 0.08:
+        return "hog"
+    if b >= 0.04:
+        return "medel"
+    return "snabb"
+
+
+def resolve_preset(spec, m: Media):
+    """'auto', 'hog', 'medel-sdr', 'snabb-hdr' ... -> (tier, mode) where mode is keep|tonemap"""
+    spec = (spec or "auto").lower()
+    rng = None
+    for suf in ("-hdr", "-sdr", ".hdr", ".sdr", "_hdr", "_sdr"):
+        if spec.endswith(suf):
+            spec, rng = spec[:-4], suf[1:]
+    tier = ALIASES.get(spec)
+    if tier is None:
+        die(f"unknown preset '{spec}' (use auto, snabb, medel, hog, optionally -hdr/-sdr)")
+    if tier == "auto":
+        tier = auto_tier(m)
+    if rng == "sdr" and m.hdr:
+        mode = "tonemap"
+    else:
+        mode = "keep"     # sdr->sdr, hdr->hdr; '-hdr' on an SDR source cannot invent HDR
+    return tier, mode
+
+
+# ---------------------------------------------------------------------------
+# Disk / staging
+# ---------------------------------------------------------------------------
+def is_slow_storage(path: Path):
+    """True for spinning disks and network mounts."""
+    try:
+        r = run(["findmnt", "-no", "SOURCE,FSTYPE", "--target", str(path)])
+        src, fstype = (r.stdout.split() + ["", ""])[:2]
+        if fstype in ("cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "9p", "drvfs"):
+            return True
+        if not src.startswith("/dev/"):
+            return False
+        dev = os.path.realpath(src)
+        name = os.path.basename(dev)
+        # partition -> parent disk; dm devices carry their own queue/rotational
+        sysdir = Path("/sys/class/block") / name
+        rot = sysdir / "queue" / "rotational"
+        if not rot.exists():
+            rot = sysdir.resolve().parent / "queue" / "rotational"
+        return rot.read_text().strip() == "1"
+    except Exception:
+        return False
+
+
+def default_stage():
+    env = os.environ.get("VOIDECODER_STAGE")
+    if env:
+        return Path(env)
+    for cand in (Path("/srv/tmp"), Path("/var/tmp")):
+        if cand.is_dir() and os.access(cand, os.W_OK) and not is_slow_storage(cand):
+            return cand / f"voidecoder-{os.getuid()}"
+    return Path("/tmp") / f"voidecoder-{os.getuid()}"
+
+
+def free_bytes(path: Path):
+    try:
+        return shutil.disk_usage(path).free
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg command building
+# ---------------------------------------------------------------------------
+def color_args(m: Media, mode):
+    if mode == "tonemap":
+        return ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+    a = []
+    for opt, val in (("-color_primaries", m.primaries), ("-color_trc", m.trc),
+                     ("-colorspace", m.matrix), ("-color_range", m.range)):
+        if val and val not in ("unknown", "reserved"):
+            a += [opt, val]
+    return a
+
+
+def video_args(job, lane_kind, q, swdec=False):
+    """input-side + video encoder args (without -i / maps / output)."""
+    m, p = job.media, PRESETS[job.tier]
+    gop = str(max(1, round((m.fps or 60) * 5)))
+    if lane_kind == "gpu":
+        tm = ("vpp_qsv=tonemap=1:format=p010:out_color_matrix=bt709:out_color_primaries=bt709:"
+              "out_color_transfer=bt709,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+        if swdec:
+            pre = ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"]
+            vf = "format=p010le,hwupload=extra_hw_frames=64" + ("," + tm if job.mode == "tonemap" else "")
+        else:
+            pre = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
+            vf = tm if job.mode == "tonemap" else "vpp_qsv=format=p010"
+        enc = ["-vf", vf, "-c:v", "av1_qsv", "-preset", p["qsv_preset"], "-global_quality", str(q), "-g", gop]
+    else:
+        pre = []
+        enc = ["-vf", "format=yuv420p10le", "-c:v", "libsvtav1", "-preset", str(p["svt_preset"]),
+               "-crf", str(q), "-g", gop, "-svtav1-params", "tune=1"]
+    return pre, enc + color_args(m, job.mode)
+
+
+def ssim_db(ssim):
+    return 99.0 if ssim >= 1 else -10 * math.log10(1 - ssim)
+
+
+# ---------------------------------------------------------------------------
+# Jobs
+# ---------------------------------------------------------------------------
+class Job:
+    def __init__(self, src: Path, media: Media, tier, mode, out: Path):
+        self.src = src
+        self.media = media
+        self.tier = tier
+        self.mode = mode
+        self.out = out
+        self.state = "queued"
+        self.lane = None
+        self.progress = 0.0
+        self.input = src          # may be swapped for a staged copy
+        self.staged = None
+        self.stage_evt = threading.Event()
+        self.staging = False
+        self.q = None
+        self.started = None
+        self.result = ""
+        self.swdec = False
+        self.src_slow = False
+        self.out_slow = False
+
+
+class Runner:
+    def __init__(self, args, jobs, stage: Path):
+        self.args = args
+        self.jobs = jobs
+        self.stage = stage
+        self.queue = sorted(jobs, key=lambda j: -j.media.work)   # largest first (GPU takes head)
+        self.qlock = threading.Lock()
+        self.procs = set()
+        # measured speeds in pixel-frames per second, per lane kind (per job)
+        self.speed = {"gpu": {}, "cpu": {}}
+        self.gpu_active = {}
+        self.cpu_lane_enabled = args.cpu_lane
+
+    # ----- process helpers -------------------------------------------------
+    def popen(self, cmd, **kw):
+        dbg(cmd)
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **kw)
+        with self.qlock:
+            self.procs.add(p)
+        return p
+
+    def forget(self, p):
+        with self.qlock:
+            self.procs.discard(p)
+
+    def kill_all(self):
+        with self.qlock:
+            for p in list(self.procs):
+                try:
+                    p.send_signal(signal.SIGTERM)
+                except Exception:
+                    pass
+
+    def ffmpeg_progress(self, cmd, job, lane, nice=0):
+        """run ffmpeg, follow -progress output, return (rc, stderr_tail)"""
+        if nice:
+            cmd = ["nice", "-n", str(nice)] + cmd
+        p = self.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        tail = []
+
+        def err_reader():
+            for line in p.stderr:
+                tail.append(line.rstrip())
+                del tail[:-40]
+        t = threading.Thread(target=err_reader, daemon=True)
+        t.start()
+        dur = job.media.duration or 1
+        for line in p.stdout:
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                try:
+                    us = int(line.split("=")[1])
+                    job.progress = min(1.0, us / 1e6 / dur)
+                except ValueError:
+                    pass
+        p.wait()
+        t.join(timeout=2)
+        self.forget(p)
+        return p.returncode, "\n".join(l for l in tail if "libva info" not in l)
+
+    # ----- staging ---------------------------------------------------------
+    def need_stage(self, job):
+        return (not self.args.no_stage and job.src_slow and
+                free_bytes(self.stage) > job.media.size * 2 + 4 * 1024**3)
+
+    def stage_job(self, job, lane=None):
+        if job.stage_evt.is_set() or not self.need_stage(job):
+            job.stage_evt.set()
+            return
+        with IO_LOCK:
+            if job.stage_evt.is_set():
+                return
+            job.staging = True
+            dst = self.stage / f"src-{os.getpid()}-{id(job):x}{job.src.suffix}"
+            t0 = time.time()
+            try:
+                shutil.copyfile(job.src, dst)
+                job.staged = dst
+                job.input = dst
+                el = max(time.time() - t0, 1e-3)
+                log(f"staged {job.src.name} to NVMe ({human_size(job.media.size)}, "
+                    f"{job.media.size / el / 1e6:.0f} MB/s)", lane or "stage")
+            except Exception as e:
+                log(f"staging failed ({e}), reading from source disk", lane or "stage")
+                try:
+                    dst.unlink()
+                except FileNotFoundError:
+                    pass
+            finally:
+                job.staging = False
+                job.stage_evt.set()
+
+    def prefetcher(self):
+        """Keep the next couple of queued jobs copied to fast storage while lanes encode."""
+        ahead = self.args.gpu_jobs + 1
+        while not STOP.is_set():
+            with self.qlock:
+                pending = [j for j in self.queue if not j.stage_evt.is_set()][:ahead]
+                staged_waiting = sum(1 for j in self.queue if j.staged)
+            if not pending:
+                return
+            if staged_waiting >= ahead:
+                time.sleep(2)
+                continue
+            self.stage_job(pending[0])
+
+    # ----- scheduling ------------------------------------------------------
+    def rate(self, kind, tier):
+        p = PRESETS[tier]
+        meas = self.speed[kind].get(tier)
+        if meas:
+            return meas
+        fps = p["qsv_fps"] if kind == "gpu" else p["svt_fps"]
+        return fps * REF_PIXELS_PER_SEC
+
+    def take_gpu(self):
+        with self.qlock:
+            if self.queue:
+                return self.queue.pop(0)
+        return None
+
+    def take_cpu(self):
+        """CPU lane only takes a job if it will finish before the GPU lanes run dry,
+        so it never becomes the slow tail of the batch."""
+        with self.qlock:
+            cands = [j for j in self.queue if j.mode != "tonemap"]
+            if not cands:
+                return None
+            j = min(cands, key=lambda x: x.media.work)
+            gpu_rate = self.rate("gpu", j.tier) * min(self.args.gpu_jobs, 1.75)
+            rest = sum(x.media.work for x in self.queue if x is not j)
+            rest += sum(x.media.work * (1 - x.progress) for x in self.gpu_active.values())
+            gpu_left = rest / gpu_rate
+            cpu_need = j.media.work / self.rate("cpu", j.tier) + 60
+            if cpu_need * 1.15 < gpu_left or self.args.cpu_first:
+                self.queue.remove(j)
+                return j
+        return None
+
+    # ----- quality probe ---------------------------------------------------
+    def sample_points(self, m: Media):
+        d = m.duration
+        if d <= 12:
+            return [(0.0, d)]
+        if d <= 40:
+            return [(d * 0.5 - 3, 6.0)]
+        return [(d * f, 4.0) for f in (0.15, 0.5, 0.85)]
+
+    def make_cuts(self, job):
+        """Stream-copy short sample clips (keyframe-aligned) to scratch. Encoder and
+        reference both decode these same files from frame 0, so frames always line up."""
+        cuts = []
+        for i, (ss, t) in enumerate(self.sample_points(job.media)):
+            c = self.stage / f"cut-{os.getpid()}-{id(job):x}-{i}.mkv"
+            r = run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.3f}",
+                     "-i", str(job.input), "-t", f"{t:.3f}", "-map", "0:V:0", "-c", "copy", str(c)])
+            if r.returncode != 0 or not c.exists() or c.stat().st_size == 0:
+                raise RuntimeError("could not cut sample: " + r.stderr.strip()[-200:])
+            cuts.append((c, t))
+        return cuts
+
+    def measure(self, job, kind, q, lane, cuts):
+        """encode sample clips at q, return (mean_db, min_db, kbps)"""
+        dbs, bits, secs = [], 0, 0.0
+        for i, (cut, t) in enumerate(cuts):
+            if STOP.is_set():
+                raise KeyboardInterrupt
+            tmp = self.stage / f"probe-{os.getpid()}-{id(job):x}-{i}.mkv"
+            pre, enc = video_args(job, kind, q, swdec=job.swdec)
+            cmd = (["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + pre +
+                   ["-i", str(cut), "-map", "0:V:0", "-an", "-sn"] + enc + [str(tmp)])
+            if kind == "cpu":
+                cmd = ["nice", "-n", "10"] + cmd
+            p = self.popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            _, err = p.communicate()
+            self.forget(p)
+            if p.returncode != 0:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("probe encode failed: " + err.strip()[-300:])
+            bits += tmp.stat().st_size * 8
+            dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                             str(tmp)]).stdout.strip() or t)
+            secs += dur
+            cmp_ = ["ffmpeg", "-nostdin", "-hide_banner", "-i", str(tmp), "-i", str(cut), "-lavfi",
+                    "[0:v]settb=1/60,setpts=N,format=yuv420p10le[a];"
+                    "[1:v]settb=1/60,setpts=N,format=yuv420p10le[b];[a][b]ssim=shortest=1",
+                    "-f", "null", "-"]
+            p = self.popen(cmp_, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            _, err = p.communicate()
+            self.forget(p)
+            tmp.unlink(missing_ok=True)
+            mm = re.search(r"All:([0-9.]+)", err)
+            if not mm:
+                raise RuntimeError("ssim measurement failed")
+            dbs.append(ssim_db(float(mm.group(1))))
+        return sum(dbs) / len(dbs), min(dbs), bits / max(secs, 1e-3) / 1000
+
+    def probe(self, job, kind, lane):
+        """Find the most compressed q that still keeps target_db against the source."""
+        p = PRESETS[job.tier]
+        target = p["target_db"]
+        q0, qmin, qmax = (p["qsv_q"], 1, 51) if kind == "gpu" else (p["svt_crf"], 1, 63)
+        slope = 0.5 if kind == "gpu" else 0.3   # dB per q step, refined from measurements
+        tested = {}
+        q = q0
+        cuts = self.make_cuts(job)
+        try:
+            self._search(job, kind, lane, cuts, tested, q, qmin, qmax, target, slope)
+        finally:
+            for c, _ in cuts:
+                c.unlink(missing_ok=True)
+        good = [k for k, (mean, low, _) in tested.items() if mean >= target and low >= target - 1.5]
+        if not good:
+            return None, tested
+        return max(good), tested
+
+    def _search(self, job, kind, lane, cuts, tested, q, qmin, qmax, target, slope):
+        """bracket + bisect: find the highest q that passes, in as few sample encodes as possible"""
+        good, bad, prev = None, None, None
+        for _ in range(6):
+            mean, low, kbps = self.measure(job, kind, q, lane, cuts)
+            tested[q] = (mean, low, kbps)
+            if prev and prev[0] != q and prev[1] != mean:
+                slope = min(1.5, max(0.1, abs((prev[1] - mean) / (prev[0] - q))))
+            prev = (q, mean)
+            ok = mean >= target and low >= target - 1.5
+            log(f"probe q={q}: {mean:.2f} dB (worst {low:.2f}), ~{kbps / 1000:.1f} Mbit/s, "
+                f"target {target} dB {'ok' if ok else 'too low'}", lane)
+            if ok:
+                good = q if good is None else max(good, q)
+            else:
+                bad = q if bad is None else min(bad, q)
+            if good is not None and bad is not None:
+                if bad - good <= 1:
+                    return
+                q = (good + bad) // 2
+            elif ok:
+                if q >= qmax:
+                    return
+                q = min(qmax, q + max(1, int((mean - target) / slope)))
+            else:
+                if q <= qmin:
+                    return
+                q = max(qmin, q - max(1, math.ceil((target - mean) / slope)))
+            if q in tested:
+                return
+
+    # ----- lane work -------------------------------------------------------
+    def encode(self, job, kind, lane):
+        m = job.media
+        job.lane = lane
+        job.started = time.time()
+        job.swdec = False
+        self.stage_job(job, lane)
+        p = PRESETS[job.tier]
+        copy_video = False
+        if job.mode == "tonemap" or self.args.no_probe:
+            job.q = p["qsv_q"] if kind == "gpu" else p["svt_crf"]
+        else:
+            try:
+                q, tested = self.probe(job, kind, lane)
+            except RuntimeError as e:
+                if kind == "gpu" and not job.swdec:
+                    log(f"GPU decode failed, retrying with CPU decode ({e})", lane)
+                    job.swdec = True
+                    q, tested = self.probe(job, kind, lane)
+                else:
+                    raise
+            if q is None:
+                log(f"no q keeps {p['target_db']} dB against the source: keeping the original video stream", lane)
+                copy_video = True
+            else:
+                est = tested[q][2] * 1000
+                if m.vbitrate and est >= m.vbitrate * 0.95:
+                    log(f"re-encode would not be smaller ({est / 1e6:.1f} vs {m.vbitrate / 1e6:.1f} Mbit/s): "
+                        "keeping the original video stream", lane)
+                    copy_video = True
+                job.q = q
+        container = self.args.format
+        part = (self.stage if job.out_slow else job.out.parent) / (job.out.stem + f".part.{container}")
+        maps = ["-map", "0:V:0", "-map", "0:a?"]
+        if container == "mkv" and m.n_subs:
+            # mp4 text subs (mov_text) cannot live in Matroska: turn them into SRT, copy the rest
+            maps += ["-map", "0:s?", "-c:s", "srt" if "mov_text" in m.sub_codecs else "copy"]
+        common_tail = maps + ["-c:a", "copy", "-map_metadata", "0", "-map_chapters", "0",
+                              "-metadata", f"encoder_settings=voidecoder {VERSION} {job.tier}/{job.mode} "
+                                           f"{'copy' if copy_video else kind + ' q=' + str(job.q)}"]
+        if container == "mp4":
+            common_tail += ["-movflags", "+faststart"]
+
+        def build(swdec):
+            if copy_video:
+                pre, enc = [], ["-c:v", "copy"]
+            else:
+                pre, enc = video_args(job, kind, job.q, swdec=swdec)
+            return (["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
+                     "-progress", "pipe:1", "-y"] + pre + ["-i", str(job.input)] + common_tail + enc + [str(part)])
+
+        what = "copying video" if copy_video else f"{'QSV av1' if kind == 'gpu' else 'SVT-AV1'} q={job.q}"
+        log(f"encoding {job.src.name} [{p['name']}{', tonemap HDR->SDR' if job.mode == 'tonemap' else ''}] {what}", lane)
+        job.state = "encoding"
+        t0 = time.time()
+        rc, err = self.ffmpeg_progress(build(job.swdec), job, lane, nice=10 if kind == "cpu" else 0)
+        if rc != 0 and kind == "gpu" and not job.swdec and not copy_video and not STOP.is_set():
+            log(f"GPU decode path failed, retrying with CPU decode: {err[-200:]}", lane)
+            job.swdec = True
+            rc, err = self.ffmpeg_progress(build(True), job, lane)
+        if rc != 0:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(err[-400:] or f"ffmpeg exit {rc}")
+        el = time.time() - t0
+        if not copy_video and el > 5:
+            meas = m.work / el
+            old = self.speed[kind].get(job.tier)
+            self.speed[kind][job.tier] = meas if not old else 0.5 * old + 0.5 * meas
+        self.verify(job, part, lane)
+        job.state = "finalizing"
+        if job.out_slow:
+            with IO_LOCK:
+                shutil.move(str(part), str(job.out))
+        else:
+            os.replace(part, job.out)
+        out_size = job.out.stat().st_size
+        speed = m.duration / el if el else 0
+        job.result = (f"{human_size(m.size)} -> {human_size(out_size)} "
+                      f"({100 * out_size / max(m.size, 1):.0f}%) in {human_time(el)} ({speed:.1f}x)")
+        log(f"done {job.out.name}: {job.result}", lane)
+
+    def verify(self, job, part, lane):
+        r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(part)])
+        try:
+            d = float(r.stdout.strip())
+        except ValueError:
+            raise RuntimeError("output is unreadable")
+        r2 = run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                  "-of", "csv=p=0", str(part)])
+        if len(r2.stdout.split()) != job.media.n_audio:
+            raise RuntimeError("audio track count differs from the source")
+        tol = max(1.0, job.media.duration * 0.005)
+        if abs(d - job.media.duration) > tol:
+            raise RuntimeError(f"duration mismatch: source {job.media.duration:.2f}s, output {d:.2f}s")
+
+    def lane_loop(self, kind, idx):
+        lane = f"{kind}{idx}"
+        while not STOP.is_set():
+            job = self.take_gpu() if kind == "gpu" else self.take_cpu()
+            if job is None:
+                if kind == "cpu":
+                    with self.qlock:
+                        left = bool(self.queue)
+                    if left:            # GPU speed estimates improve as jobs finish: ask again later
+                        if STOP.wait(15):
+                            return
+                        continue
+                    log("queue empty, CPU lane done", lane)
+                return
+            if kind == "gpu":
+                with self.qlock:
+                    self.gpu_active[lane] = job
+            try:
+                self.encode(job, kind, lane)
+                job.state = "done"
+            except KeyboardInterrupt:
+                job.state = "cancelled"
+                return
+            except Exception as e:
+                job.state = "failed"
+                job.result = str(e).strip().splitlines()[-1] if str(e).strip() else repr(e)
+                if not STOP.is_set():
+                    log(f"FAILED {job.src.name}: {e}", lane)
+            finally:
+                with self.qlock:
+                    self.gpu_active.pop(lane, None)
+                if job.staged:
+                    job.staged.unlink(missing_ok=True)
+                    job.staged = None
+
+    def reporter(self):
+        interval = 10 if sys.stdout.isatty() else 60
+        last = 0
+        while not STOP.wait(1):
+            if time.time() - last < interval:
+                continue
+            last = time.time()
+            active = [j for j in self.jobs if j.state == "encoding"]
+            for j in active:
+                el = time.time() - j.started
+                eta = (el / j.progress - el) if j.progress > 0.01 else 0
+                log(f"{j.src.name}: {100 * j.progress:.0f}%" + (f", ETA {human_time(eta)}" if eta else ""), j.lane)
+
+    def run(self):
+        threads = []
+        if any(j.src_slow for j in self.jobs) and not self.args.no_stage:
+            threads.append(threading.Thread(target=self.prefetcher, daemon=True))
+        for i in range(self.args.gpu_jobs):
+            threads.append(threading.Thread(target=self.lane_loop, args=("gpu", i + 1), daemon=True))
+        if self.cpu_lane_enabled:
+            threads.append(threading.Thread(target=self.cpu_starter, daemon=True))
+        rep = threading.Thread(target=self.reporter, daemon=True)
+        for t in threads:
+            t.start()
+        rep.start()
+        try:
+            while any(t.is_alive() for t in threads):
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            log("interrupted, stopping encoders")
+            STOP.set()
+            self.kill_all()
+            for t in threads:
+                t.join(timeout=10)
+        STOP.set()
+
+    def cpu_starter(self):
+        # let the GPU lanes measure their real speed before deciding what the CPU can take
+        for _ in range(20):
+            if STOP.wait(1):
+                return
+        self.lane_loop("cpu", 1)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def collect_inputs(paths):
+    out = []
+    for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            out += sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in VIDEO_EXTS)
+        elif p.is_file():
+            out.append(p)
+        else:
+            log(f"skipping {p}: not found")
+    return out
+
+
+def check_tools():
+    for t in ("ffmpeg", "ffprobe"):
+        if not shutil.which(t):
+            die(f"{t} not found (run install.sh)")
+    enc = run(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+    return ("av1_qsv" in enc and os.path.exists("/dev/dri/renderD128")), ("libsvtav1" in enc)
+
+
+def print_presets():
+    print("presets (quality is measured against the source with SSIM on sample clips):\n")
+    for k in TIER_ORDER[::-1]:
+        p = PRESETS[k]
+        print(f"  {p['name']:<6} target >= {p['target_db']} dB SSIM   GPU av1_qsv {p['qsv_preset']:<8} "
+              f"CPU svt-av1 p{p['svt_preset']}   {p['desc']}")
+    print("\n  auto   (default) picks the cheapest tier whose quality class is >= the source")
+    print("  add -sdr to tonemap an HDR source to SDR on the GPU, e.g. -p medel-sdr")
+    print("  HDR sources stay HDR10 (10-bit, BT.2020/PQ + mastering metadata) unless -sdr is given")
+
+
+def state_dir():
+    d = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "voidecoder"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def main():
+    global LOGF
+    ap = argparse.ArgumentParser(
+        prog="renc", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="voidecoder: re-encode recordings to AV1 on the GPU (+CPU) without "
+                    "dropping below the source's quality.",
+        epilog="examples:\n"
+               "  renc /data/rec/*-videos.mkv /data/encoded\n"
+               "  renc -p medel --bg /data/rec /data/encoded\n"
+               "  renc --info clip.mkv")
+    ap.add_argument("paths", nargs="+", metavar="INPUT... OUTDIR")
+    ap.add_argument("-p", "--preset", default="auto", help="auto (default), snabb, medel, hog; suffix -hdr/-sdr")
+    ap.add_argument("-j", "--gpu-jobs", type=int, default=2,
+                    help="parallel GPU encodes (default 2; Arc A770 saturates at 2)")
+    ap.add_argument("--no-cpu-lane", dest="cpu_lane", action="store_false",
+                    help="do not run SVT-AV1 jobs on the CPU next to the GPU")
+    ap.add_argument("--no-probe", action="store_true", help="skip the SSIM search, use preset q values as is")
+    ap.add_argument("-f", "--format", choices=["mkv", "mp4"], default="mkv", help="output container (default mkv)")
+    ap.add_argument("--stage", type=Path, help="fast scratch dir (default /srv/tmp/voidecoder-UID or $VOIDECODER_STAGE)")
+    ap.add_argument("--no-stage", action="store_true", help="never copy sources to the scratch dir")
+    ap.add_argument("--force", action="store_true", help="also re-encode files already named *-encoded-*")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show the plan, encode nothing")
+    ap.add_argument("--info", action="store_true", help="analyse inputs and show what auto would pick")
+    ap.add_argument("--bg", action="store_true", help="detach and run in the background (log in ~/.local/state/voidecoder)")
+    ap.add_argument("--list-presets", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--cpu-first", action="store_true", help=argparse.SUPPRESS)  # testing: CPU lane ignores the tail guard
+    ap.add_argument("-V", "--version", action="version", version=f"voidecoder {VERSION}")
+    if "--list-presets" in sys.argv or "--presets" in sys.argv:
+        print_presets()
+        return 0
+    args = ap.parse_args()
+
+    if args.info:
+        files = collect_inputs(args.paths)
+        for f in files:
+            try:
+                m = Media(f)
+            except Exception as e:
+                print(f"{f}: {e}")
+                continue
+            tier, mode = resolve_preset(args.preset, m)
+            print(f"{f}\n  {m.describe()}\n  {m.bpp():.3f} bpp (AV1-normalised)  ->  preset {PRESETS[tier]['name']}"
+                  f"{' (tonemap to SDR)' if mode == 'tonemap' else ''}, keep {'HDR10' if m.hdr and mode == 'keep' else 'SDR'}")
+        return 0
+
+    if len(args.paths) < 2:
+        die("need at least one INPUT and an OUTDIR")
+    *inputs, outdir = args.paths
+    outdir = Path(outdir)
+    if outdir.exists() and not outdir.is_dir():
+        die(f"OUTDIR {outdir} is a file (the last argument must be the output directory)")
+
+    if args.bg:
+        logdir = state_dir()
+        logp = logdir / f"renc-{dt.datetime.now():%Y%m%d-%H%M%S}.log"
+        argv = [a for a in sys.argv[1:] if a != "--bg"]
+        env = dict(os.environ, VOIDECODER_LOG=str(logp))
+        with open(os.devnull) as dn:
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, stdin=dn,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True, env=env)
+        print(f"voidecoder running in background, pid {p.pid}\nlog: {logp}\nfollow: tail -f {logp}")
+        return 0
+
+    logp = os.environ.get("VOIDECODER_LOG") or str(state_dir() / f"renc-{dt.datetime.now():%Y%m%d-%H%M%S}.log")
+    LOGF = open(logp, "a")
+
+    have_gpu, have_svt = check_tools()
+    if not have_gpu:
+        die("no Intel QSV AV1 encoder / GPU found (need av1_qsv and /dev/dri/renderD128)")
+    args.gpu_jobs = max(1, args.gpu_jobs)
+    if args.cpu_lane and (not have_svt or (os.cpu_count() or 1) < 6):
+        args.cpu_lane = False
+
+    files = collect_inputs(inputs)
+    if not files:
+        die("no input files")
+    outdir.mkdir(parents=True, exist_ok=True)
+    stage = args.stage or default_stage()
+    stage.mkdir(parents=True, exist_ok=True)
+    out_slow = is_slow_storage(outdir) and not is_slow_storage(stage)
+    ext = "." + args.format
+
+    log(f"voidecoder {VERSION}  log: {logp}")
+    jobs = []
+    for f in files:
+        if ENCODED_RE.search(f.stem) and not args.force:
+            log(f"skip {f.name}: already a voidecoder output (use --force)")
+            continue
+        try:
+            m = Media(f)
+        except Exception as e:
+            log(f"skip {f.name}: {e}")
+            continue
+        tier, mode = resolve_preset(args.preset, m)
+        out = output_name(f, outdir, ext)
+        j = Job(f, m, tier, mode, out)
+        j.src_slow = is_slow_storage(f.parent) and not is_slow_storage(stage)
+        j.out_slow = out_slow
+        jobs.append(j)
+        log(f"{f.name}: {m.describe()} -> {PRESETS[tier]['name']}"
+            f"{' tonemap->SDR' if mode == 'tonemap' else (' HDR10' if m.hdr else '')} -> {out.name}")
+    if not jobs:
+        die("nothing to do", 0)
+    if args.dry_run:
+        return 0
+
+    lock_f = open(state_dir() / "gpu.lock", "w")
+    try:
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another renc is using the GPU, waiting for it to finish")
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+
+    total_in = sum(j.media.duration for j in jobs)
+    log(f"{len(jobs)} file(s), {human_time(total_in)} of video. lanes: {args.gpu_jobs}x GPU (av1_qsv)"
+        f"{' + 1x CPU (svt-av1)' if args.cpu_lane else ''}. scratch: {stage}"
+        f"{' (sources on slow disk: staged)' if any(j.src_slow for j in jobs) else ''}")
+    t0 = time.time()
+    r = Runner(args, jobs, stage)
+    def on_term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
+    r.run()
+    # leftovers from an interrupted run
+    for j in jobs:
+        if j.staged:
+            j.staged.unlink(missing_ok=True)
+        for c in ((stage / (j.out.stem + f".part{ext}")), (outdir / (j.out.stem + f".part{ext}"))):
+            c.unlink(missing_ok=True)
+    done = [j for j in jobs if j.state == "done"]
+    bad = [j for j in jobs if j.state != "done"]
+    log(f"finished in {human_time(time.time() - t0)}: {len(done)} done, {len(bad)} not done")
+    for j in done:
+        log(f"  ok   {j.out.name}  {j.result}")
+    for j in bad:
+        log(f"  {j.state:<5} {j.src.name}  {j.result}")
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

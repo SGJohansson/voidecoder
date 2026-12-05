@@ -25,7 +25,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".flv", ".m4v"}
 ENCODED_RE = re.compile(r"-encoded-\d{4}\.\d{2}\.\d{2}-\d{4}$")
@@ -43,15 +43,15 @@ PRESETS = {
     "hog": dict(
         name="hög", desc="high quality / larger files, visually transparent",
         target_db=23.0, qsv_preset="veryslow", qsv_q=20, svt_preset=7, svt_crf=24,
-        qsv_fps=160, svt_fps=28),
+        qsv_fps=160, svt_fps=28, ceiling_margin=0.6),
     "medel": dict(
         name="medel", desc="balanced, roughly half the size of hög",
         target_db=21.0, qsv_preset="slow", qsv_q=25, svt_preset=8, svt_crf=30,
-        qsv_fps=260, svt_fps=40),
+        qsv_fps=260, svt_fps=40, ceiling_margin=1.5),
     "snabb": dict(
         name="snabb", desc="fast / small, visible softening on fine detail",
         target_db=18.5, qsv_preset="veryfast", qsv_q=30, svt_preset=10, svt_crf=37,
-        qsv_fps=385, svt_fps=80),
+        qsv_fps=385, svt_fps=80, ceiling_margin=3.0),
 }
 TIER_ORDER = ["snabb", "medel", "hog"]
 ALIASES = {
@@ -323,7 +323,8 @@ def video_args(job, lane_kind, q, swdec=False):
         pre = []
         enc = ["-vf", "format=yuv420p10le", "-c:v", "libsvtav1", "-preset", str(p["svt_preset"]),
                "-crf", str(q), "-g", gop, "-svtav1-params", "tune=1"]
-    return pre, enc + color_args(m, job.mode)
+    # never invent or drop frames: keep the source's own timestamps (VFR stays VFR, 90 stays 90)
+    return pre, enc + ["-fps_mode", "passthrough"] + color_args(m, job.mode)
 
 
 def ssim_db(ssim):
@@ -560,22 +561,54 @@ class Runner:
         tested = {}
         q = q0
         cuts = self.make_cuts(job)
+
+        def passing(t):
+            return [k for k, (mean, low, _) in tested.items() if mean >= t and low >= t - 1.5]
         try:
             self._search(job, kind, lane, cuts, tested, q, qmin, qmax, target, slope)
+            if not passing(target):
+                # Grainy / noisy sources (film grain, lens effects, 8-bit noise) cap SSIM even at
+                # near-lossless settings. Measure what the encoder can reach at all, and hold the
+                # file to that ceiling minus the tier's allowance: loss is then only what the
+                # compression forces, never more.
+                qc = 12 if kind == "gpu" else 10
+                if qc not in tested:
+                    mean, low, kbps = self.measure(job, kind, qc, lane, cuts)
+                    tested[qc] = (mean, low, kbps)
+                    log(f"probe q={qc}: {mean:.2f} dB (worst {low:.2f}), ~{kbps / 1000:.1f} Mbit/s, ceiling check", lane)
+                ceiling = max(v[0] for v in tested.values())
+                eff = round(min(target, ceiling - p["ceiling_margin"]), 2)
+                if eff < target:
+                    log(f"source caps SSIM at ~{ceiling:.2f} dB (grain/noise): target {target} -> {eff} dB", lane)
+                    target = eff
+                    if not passing(target):
+                        start = max([k for k in tested if tested[k][0] >= target] or [qc])
+                        self._search(job, kind, lane, cuts, tested, start, qmin, qmax, target, slope)
         finally:
             for c, _ in cuts:
                 c.unlink(missing_ok=True)
-        good = [k for k, (mean, low, _) in tested.items() if mean >= target and low >= target - 1.5]
+        good = passing(target)
         if not good:
             return None, tested
         return max(good), tested
 
     def _search(self, job, kind, lane, cuts, tested, q, qmin, qmax, target, slope):
         """bracket + bisect: find the highest q that passes, in as few sample encodes as possible"""
-        good, bad, prev = None, None, None
+        prev = None
+        oks = [k for k, (m_, l_, _) in tested.items() if m_ >= target and l_ >= target - 1.5]
+        bads = [k for k in tested if k not in oks]
+        good = max(oks) if oks else None
+        bad = min([k for k in bads if good is None or k > good] or [None], key=lambda x: x or 0) if bads else None
+        if good is not None and bad is not None and bad - good <= 1:
+            return
+        if good is not None and bad is not None:
+            q = (good + bad) // 2
         for _ in range(6):
-            mean, low, kbps = self.measure(job, kind, q, lane, cuts)
-            tested[q] = (mean, low, kbps)
+            if q in tested:
+                mean, low, kbps = tested[q]
+            else:
+                mean, low, kbps = self.measure(job, kind, q, lane, cuts)
+                tested[q] = (mean, low, kbps)
             if prev and prev[0] != q and prev[1] != mean:
                 slope = min(1.5, max(0.1, abs((prev[1] - mean) / (prev[0] - q))))
             prev = (q, mean)
@@ -598,8 +631,6 @@ class Runner:
                 if q <= qmin:
                     return
                 q = max(qmin, q - max(1, math.ceil((target - mean) / slope)))
-            if q in tested:
-                return
 
     # ----- lane work -------------------------------------------------------
     def encode(self, job, kind, lane):

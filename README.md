@@ -29,8 +29,10 @@ second machine, so your gaming PC stays free.
 
 - **Quality floor, not guesswork.** Every preset is an SSIM target relative to the source. Before each encode,
   voidecoder encodes sample clips and bisects to the most compressed setting that still meets the target.
-- **Never worse than it has to be.** If no setting meets the target, or the result would not be smaller,
-  the original video stream is kept untouched (lossless remux).
+- **Never worse than it has to be.** Grainy sources can cap SSIM even at near-lossless settings; then the target
+  becomes that ceiling minus the preset's allowance, so you only lose what compression forces. If the result
+  would still not be smaller, the original video stream is kept untouched (lossless remux).
+- **Frame rate is sacred.** Timestamps pass straight through: 60 stays 60, 90 stays 90, VFR stays VFR.
 - **GPU + CPU.** Two parallel `av1_qsv` sessions saturate an Arc A770. A third lane runs SVT-AV1 on the CPU,
   but only takes a file it can finish before the GPU runs out of work, so it never becomes the slow tail.
 - **HDR aware.** HDR10 / HLG sources stay HDR, with 10-bit, BT.2020, PQ/HLG and mastering metadata kept.

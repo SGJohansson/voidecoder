@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 - 2026-12-05
+
+- Grainy / noisy sources (film grain, lens effects, high frame rate captures) cap SSIM even at
+  near-lossless settings. renc now measures that ceiling and holds the file to the ceiling minus
+  the preset's allowance (hög 0.6 dB, medel 1.5 dB, snabb 3 dB) instead of giving up and copying
+- Frame timing is passed through explicitly (`-fps_mode passthrough`): frame rate and VFR timestamps are never changed
+- Quality search reuses earlier sample measurements instead of encoding the same q twice
+
 ## 1.0.0 - 2026-12-05
 
 First release.

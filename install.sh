@@ -28,8 +28,8 @@ ln -sf "$here/renc" "$HOME/.local/bin/renc"
 ln -sf "$here/renc" "$HOME/.local/bin/voidecoder"
 
 echo ">> checking GPU encoders"
-ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "av1_qsv|libsvtav1" || {
-  echo "!! av1_qsv not found in this ffmpeg build"; exit 1; }
+ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "hevc_qsv|h264_qsv|av1_qsv|libx265|libsvtav1" || {
+  echo "!! no QSV encoders (hevc_qsv) in this ffmpeg build"; exit 1; }
 LIBVA_DRIVER_NAME=iHD vainfo 2>/dev/null | grep -q "VAProfileAV1Profile0.*EncSlice" \
   && echo ">> GPU AV1 encode: ok" || echo "!! vainfo shows no AV1 encode entrypoint (Arc / Xe2+ needed)"
 

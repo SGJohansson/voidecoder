@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 - 2026-12-05
+
+Course change: the main job is now making recordings editable in Adobe Premiere (which cannot import AV1).
+
+- **Default output is HEVC Main10 in .mp4** (`hvc1` tag, 1 s keyframe interval for smooth scrubbing)
+- `-c/--codec`: `hevc` (default), `h264` (8-bit SDR, HDR is tonemapped), `av1` (compact .mkv),
+  `prores` (ProRes 422 HQ .mov), `dnxhr` (DNxHR HQX .mov)
+- An AV1 source is never copied into HEVC/H.264 output; the video stream is only copied when the source already
+  is in the output codec. If the floor is unreachable, the best tested quality is used instead of copying
+- CPU lane uses x265 / x264 / SVT-AV1 to match the codec
+- `-f mov`; mp4 audio that mp4 cannot hold is converted to AAC 320k
+- New `-h` help: grouped options, codec table, presets and examples; `--list-presets` also lists codecs
+- README: output codec table, Premiere FAQ, updated cookbook
+
 ## 1.2.0 - 2026-12-05
 
 - Phone video: rotation / portrait tags are kept and pixels are never turned (`-noautorotate` everywhere,

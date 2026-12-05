@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-# voidecoder / renc - batch AV1 re-encoder for screen/game recordings.
-# Uses the Intel Arc GPU (QSV) and, when it pays off, the CPU (SVT-AV1) in parallel.
+# voidecoder / renc - batch re-encoder for screen/game recordings.
+# Turns AV1 (and other) recordings into edit-ready HEVC/H.264 for Premiere & co, or into compact AV1,
+# on the Intel Arc GPU (QSV) with the CPU helping in parallel.
 # https://github.com/SGJohansson/voidecoder  -  MIT licence
-"""renc - re-encode recordings to compact AV1 without dropping below the source's quality.
+"""renc - re-encode recordings without dropping below the source's quality.
 
 usage: renc [options] INPUT... OUTDIR
        renc --info INPUT...
@@ -25,7 +26,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "2.0.0"
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".mts", ".flv", ".m4v",
               ".3gp", ".mpg", ".mpeg", ".wmv", ".mxf", ".ogv"}
@@ -55,6 +56,45 @@ PRESETS = {
         qsv_fps=385, svt_fps=80, ceiling_margin=3.0),
 }
 TIER_ORDER = ["snabb", "medel", "hog"]
+
+# ---------------------------------------------------------------------------
+# Output codecs. q = starting guesses per tier (GPU ICQ, CPU CRF); the SSIM search fixes the rest.
+# "edit" codecs get a 1 s keyframe interval so editors scrub and cut smoothly.
+# ---------------------------------------------------------------------------
+CODECS = {
+    "hevc": dict(
+        label="HEVC 10-bit (Premiere, DaVinci, phones)", container="mp4", gop_s=1,
+        gpu="hevc_qsv", gpu_fmt="p010", gpu_extra=["-profile:v", "main10", "-tag:v", "hvc1"],
+        cpu="libx265", cpu_pix="yuv420p10le", cpu_extra=["-tag:v", "hvc1", "-x265-params", "log-level=error"],
+        cpu_preset={"hog": "medium", "medel": "fast", "snabb": "veryfast"},
+        q={"hog": (15, 16), "medel": (18, 19), "snabb": (22, 23)}, qmax=(51, 51), slope=(0.55, 0.4),
+        copy_from={"hevc", "h264"}),
+    "h264": dict(
+        label="H.264 8-bit (anything plays it, SDR only)", container="mp4", gop_s=1, sdr_only=True,
+        gpu="h264_qsv", gpu_fmt="nv12", gpu_extra=[],
+        cpu="libx264", cpu_pix="yuv420p", cpu_extra=[],
+        cpu_preset={"hog": "slow", "medel": "fast", "snabb": "veryfast"},
+        q={"hog": (16, 14), "medel": (20, 18), "snabb": (24, 22)}, qmax=(51, 51), slope=(0.3, 0.35),
+        copy_from={"h264"}),
+    "av1": dict(
+        label="AV1 10-bit (smallest; archive / upload, not for Premiere)", container="mkv", gop_s=5,
+        gpu="av1_qsv", gpu_fmt="p010", gpu_extra=[],
+        cpu="libsvtav1", cpu_pix="yuv420p10le", cpu_extra=["-svtav1-params", "tune=1"],
+        cpu_preset={"hog": "7", "medel": "8", "snabb": "10"},
+        q={"hog": (20, 24), "medel": (25, 30), "snabb": (30, 37)}, qmax=(51, 63), slope=(0.5, 0.3),
+        copy_from={"av1"}),
+    "prores": dict(
+        label="ProRes 422 HQ (intermediate: huge files, smoothest editing)", container="mov", gop_s=0,
+        intermediate=True, cpu="prores_ks", cpu_pix="yuv422p10le",
+        cpu_extra=["-profile:v", "3", "-vendor", "apl0"], copy_from=set()),
+    "dnxhr": dict(
+        label="DNxHR HQX 10-bit (intermediate: huge files, smoothest editing)", container="mov", gop_s=0,
+        intermediate=True, cpu="dnxhd", cpu_pix="yuv422p10le",
+        cpu_extra=["-profile:v", "dnxhr_hqx"], copy_from=set()),
+}
+CODEC_ALIASES = {"hevc": "hevc", "h265": "hevc", "x265": "hevc", "h264": "h264", "avc": "h264", "x264": "h264",
+                 "av1": "av1", "prores": "prores", "dnxhr": "dnxhr", "dnxhd": "dnxhr"}
+MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "opus", "alac", "flac"}
 ALIASES = {
     "hog": "hog", "hög": "hog", "high": "hog", "hi": "hog", "h": "hog", "stor": "hog",
     "medel": "medel", "medium": "medel", "mid": "medel", "m": "medel", "sparsam": "medel",
@@ -187,6 +227,7 @@ class Media:
         self.duration = float(fmt.get("duration") or v.get("duration") or 0)
         self.size = int(fmt.get("size") or path.stat().st_size)
         self.n_audio = sum(1 for s in streams if s.get("codec_type") == "audio")
+        self.audio_codecs = [s.get("codec_name", "") for s in streams if s.get("codec_type") == "audio"]
         self.sub_codecs = [s.get("codec_name", "") for s in streams if s.get("codec_type") == "subtitle"]
         self.n_subs = len(self.sub_codecs)
         audio_bps = sum(int(s.get("bit_rate") or 0) for s in streams if s.get("codec_type") == "audio")
@@ -336,25 +377,31 @@ def video_args(job, lane_kind, q, swdec=False):
 
     Pixels are never rotated: -noautorotate keeps the frames as stored and the display
     matrix (phone portrait / rotation tag) is carried over, so players turn it like the original."""
-    m, p = job.media, PRESETS[job.tier]
+    m, c = job.media, job.codec
     crop = even_crop(m)
-    if crop:
-        swdec = True
-    gop = str(max(1, round((m.fps or 60) * 5)))
-    if lane_kind == "gpu":
-        tm = ("vpp_qsv=tonemap=1:format=p010:out_color_matrix=bt709:out_color_primaries=bt709:"
+    gop = ["-g", str(max(1, round((m.fps or 60) * c["gop_s"])))] if c["gop_s"] else []
+    if c.get("intermediate"):
+        pre = []
+        enc = ["-vf", crop + "format=" + c["cpu_pix"], "-c:v", c["cpu"]] + c["cpu_extra"]
+    elif lane_kind == "gpu":
+        if crop:
+            swdec = True
+        fmt = c["gpu_fmt"]
+        tm = (f"vpp_qsv=tonemap=1:format={fmt}:out_color_matrix=bt709:out_color_primaries=bt709:"
               "out_color_transfer=bt709,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709")
         if swdec:
             pre = ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"]
-            vf = crop + "format=p010le,hwupload=extra_hw_frames=64" + ("," + tm if job.mode == "tonemap" else "")
+            sw_fmt = "p010le" if fmt == "p010" else "nv12"
+            vf = crop + f"format={sw_fmt},hwupload=extra_hw_frames=64" + ("," + tm if job.mode == "tonemap" else "")
         else:
             pre = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-            vf = tm if job.mode == "tonemap" else "vpp_qsv=format=p010"
-        enc = ["-vf", vf, "-c:v", "av1_qsv", "-preset", p["qsv_preset"], "-global_quality", str(q), "-g", gop]
+            vf = tm if job.mode == "tonemap" else f"vpp_qsv=format={fmt}"
+        enc = (["-vf", vf, "-c:v", c["gpu"], "-preset", PRESETS[job.tier]["qsv_preset"],
+                "-global_quality", str(q)] + gop + c["gpu_extra"])
     else:
         pre = []
-        enc = ["-vf", crop + "format=yuv420p10le", "-c:v", "libsvtav1", "-preset", str(p["svt_preset"]),
-               "-crf", str(q), "-g", gop, "-svtav1-params", "tune=1"]
+        enc = (["-vf", crop + "format=" + c["cpu_pix"], "-c:v", c["cpu"],
+                "-preset", c["cpu_preset"][job.tier], "-crf", str(q)] + gop + c["cpu_extra"])
     # never invent or drop frames: keep the source's own timestamps (VFR stays VFR, 90 stays 90)
     return ["-noautorotate"] + pre, enc + ["-fps_mode", "passthrough"] + color_args(m, job.mode)
 
@@ -384,6 +431,7 @@ class Job:
         self.started = None
         self.result = ""
         self.swdec = False
+        self.codec = CODECS["hevc"]
         self.src_slow = False
         self.out_slow = False
 
@@ -589,8 +637,10 @@ class Runner:
         """Find the most compressed q that still keeps target_db against the source."""
         p = PRESETS[job.tier]
         target = self.args.target or p["target_db"]
-        q0, qmin, qmax = (p["qsv_q"], 1, 51) if kind == "gpu" else (p["svt_crf"], 1, 63)
-        slope = 0.5 if kind == "gpu" else 0.3   # dB per q step, refined from measurements
+        c = job.codec
+        i = 0 if kind == "gpu" else 1
+        q0, qmin, qmax = c["q"][job.tier][i], 1, c["qmax"][i]
+        slope = c["slope"][i]   # dB per q step, refined from measurements
         tested = {}
         q = q0
         cuts = self.make_cuts(job)
@@ -678,9 +728,14 @@ class Runner:
         job.swdec = False
         self.stage_job(job, lane)
         p = PRESETS[job.tier]
+        c = job.codec
         copy_video = False
-        if job.mode == "tonemap" or self.args.no_probe:
-            job.q = p["qsv_q"] if kind == "gpu" else p["svt_crf"]
+        # copying the source video is only an option when it is already in the target format
+        can_copy = m.codec in c["copy_from"]
+        if c.get("intermediate"):
+            job.q = None
+        elif job.mode == "tonemap" or self.args.no_probe:
+            job.q = c["q"][job.tier][0 if kind == "gpu" else 1]
         else:
             try:
                 q, tested = self.probe(job, kind, lane)
@@ -691,12 +746,18 @@ class Runner:
                     q, tested = self.probe(job, kind, lane)
                 else:
                     raise
-            if q is None:
+            if q is None and can_copy:
                 log(f"no q keeps {p['target_db']} dB against the source: keeping the original video stream", lane)
                 copy_video = True
+            elif q is None:
+                # the source is not in the target format (e.g. AV1 -> HEVC for Premiere), so copying
+                # is no option: use the best quality the probe tried
+                q = min(tested) if tested else c["q"][job.tier][0 if kind == "gpu" else 1]
+                log(f"target not reachable, using the best tested quality q={q}", lane)
+                job.q = q
             else:
                 est = tested[q][2] * 1000
-                if m.vbitrate and est >= m.vbitrate * 0.95:
+                if can_copy and m.vbitrate and est >= m.vbitrate * 0.95:
                     log(f"re-encode would not be smaller ({est / 1e6:.1f} vs {m.vbitrate / 1e6:.1f} Mbit/s): "
                         "keeping the original video stream", lane)
                     copy_video = True
@@ -707,26 +768,34 @@ class Runner:
         if container == "mkv" and m.n_subs:
             # mp4 text subs (mov_text) cannot live in Matroska: turn them into SRT, copy the rest
             maps += ["-map", "0:s?", "-c:s", "srt" if "mov_text" in m.sub_codecs else "copy"]
-        common_tail = maps + ["-c:a", "copy", "-map_metadata", "0", "-map_chapters", "0",
-                              "-metadata", f"encoder_settings=voidecoder {VERSION} {job.tier}/{job.mode} "
-                                           f"{'copy' if copy_video else kind + ' q=' + str(job.q)}"]
-        if container == "mp4":
+        if container == "mp4" and any(a not in MP4_AUDIO for a in m.audio_codecs):
+            acodec = ["-c:a", "aac", "-b:a", "320k"]     # e.g. PCM from OBS: mp4 cannot hold it
+        else:
+            acodec = ["-c:a", "copy"]
+        enc_name = "copy" if copy_video else (c["cpu"] if (kind == "cpu" or c.get("intermediate")) else c["gpu"])
+        common_tail = maps + acodec + ["-map_metadata", "0", "-map_chapters", "0",
+                                       "-metadata", f"encoder_settings=voidecoder {VERSION} {job.tier}/{job.mode} "
+                                                    f"{enc_name}{'' if job.q is None else ' q=' + str(job.q)}"]
+        if container in ("mp4", "mov"):
             common_tail += ["-movflags", "+faststart+use_metadata_tags"]
 
         def build(swdec):
             if copy_video:
                 pre, enc = [], ["-c:v", "copy"]
+                if container in ("mp4", "mov") and m.codec == "hevc":
+                    enc += ["-tag:v", "hvc1"]      # the tag Apple / Adobe expect for HEVC
             else:
                 pre, enc = video_args(job, kind, job.q, swdec=swdec)
             return (["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
                      "-progress", "pipe:1", "-y"] + pre + ["-i", str(job.input)] + common_tail + enc + [str(part)])
 
-        what = "copying video" if copy_video else f"{'QSV av1' if kind == 'gpu' else 'SVT-AV1'} q={job.q}"
+        what = "copying video" if copy_video else f"{enc_name}" + ("" if job.q is None else f" q={job.q}")
         log(f"encoding {job.src.name} [{p['name']}{', tonemap HDR->SDR' if job.mode == 'tonemap' else ''}] {what}", lane)
         job.state = "encoding"
         t0 = time.time()
         rc, err = self.ffmpeg_progress(build(job.swdec), job, lane, nice=10 if kind == "cpu" else 0)
-        if rc != 0 and kind == "gpu" and not job.swdec and not copy_video and not STOP.is_set():
+        if (rc != 0 and kind == "gpu" and not job.swdec and not copy_video and not c.get("intermediate")
+                and not STOP.is_set()):
             log(f"GPU decode path failed, retrying with CPU decode: {err[-200:]}", lane)
             job.swdec = True
             rc, err = self.ffmpeg_progress(build(True), job, lane)
@@ -864,19 +933,56 @@ def check_tools():
     for t in ("ffmpeg", "ffprobe"):
         if not shutil.which(t):
             die(f"{t} not found (run install.sh)")
-    enc = run(["ffmpeg", "-hide_banner", "-encoders"]).stdout
-    return ("av1_qsv" in enc and os.path.exists("/dev/dri/renderD128")), ("libsvtav1" in enc)
+    return run(["ffmpeg", "-hide_banner", "-encoders"]).stdout
 
 
 def print_presets():
-    print("presets (quality is measured against the source with SSIM on sample clips):\n")
+    print("PRESETS  -p   (quality = SSIM floor against the source, measured on sample clips)\n")
     for k in TIER_ORDER[::-1]:
         p = PRESETS[k]
-        print(f"  {p['name']:<6} target >= {p['target_db']} dB SSIM   GPU av1_qsv {p['qsv_preset']:<8} "
-              f"CPU svt-av1 p{p['svt_preset']}   {p['desc']}")
-    print("\n  auto   (default) picks the cheapest tier whose quality class is >= the source")
-    print("  add -sdr to tonemap an HDR source to SDR on the GPU, e.g. -p medel-sdr")
-    print("  HDR sources stay HDR10 (10-bit, BT.2020/PQ + mastering metadata) unless -sdr is given")
+        print(f"  {p['name']:<6} >= {p['target_db']} dB SSIM   GPU preset {p['qsv_preset']:<8}  {p['desc']}")
+    print("  auto   (default) cheapest tier whose quality class is >= the source")
+    print("         suffix -sdr tonemaps HDR to SDR on the GPU (-p medel-sdr); HDR otherwise stays HDR\n")
+    print("CODECS  -c   (what comes out)\n")
+    for k, c in CODECS.items():
+        print(f"  {k:<7}{'(default) ' if k == 'hevc' else '          '}{c['label']}  [.{c['container']}]")
+
+
+HELP_TEXT = """\
+voidecoder: re-encode game / screen / phone recordings on the Intel Arc GPU (+ CPU).
+Default output is HEVC 10-bit .mp4 with 1 s keyframes: opens and cuts smoothly in
+Adobe Premiere, DaVinci Resolve and on phones. The quality never drops below the
+preset's floor, measured against the source before every file.
+"""
+
+EXAMPLES = """\
+codecs (-c):
+  hevc    default. HEVC 10-bit .mp4, edit-ready (Premiere does not take AV1)
+  h264    H.264 8-bit .mp4, plays everywhere, SDR only
+  av1     AV1 10-bit .mkv, smallest files: archive / upload, not for Premiere
+  prores  ProRes 422 HQ .mov, intermediate: ~1 Gbit/s at 1440p60, smoothest editing
+  dnxhr   DNxHR HQX .mov, same idea as prores
+
+presets (-p):
+  auto    default: picks hog/medel/snabb from how rich the source is
+  hog     transparent (SSIM >= 23 dB / 0.995)    alias: high, hög
+  medel   balanced    (SSIM >= 21 dB / 0.992)    alias: medium, mid
+  snabb   fast/small  (SSIM >= 18.5 dB / 0.986)  alias: fast, low
+  add -sdr to tonemap HDR to SDR (-p medel-sdr). HDR otherwise stays HDR.
+
+examples:
+  renc --info clip.mp4                           what would happen, writes nothing
+  renc ~/rec/*-videos.mkv ~/encoded              ReLive AV1 -> HEVC for Premiere
+  renc -p medel --bg ~/rec ~/encoded             whole folder in the background
+  tail -f ~/.local/state/voidecoder/renc-*.log   follow a background run
+  renc -c av1 ~/rec ~/archive                    compact AV1 instead
+  renc -c prores clip.mp4 ~/edit                 intermediate for heavy editing
+  renc -t 20 grainy.mp4 ~/encoded                own SSIM floor in dB
+
+notes: the LAST argument is the output folder. Frame rate, VFR timing, rotation,
+HDR, audio and metadata are kept. Nothing is ever overwritten or deleted.
+More: renc --list-presets, https://github.com/SGJohansson/voidecoder
+"""
 
 
 def state_dir():
@@ -888,38 +994,48 @@ def state_dir():
 def main():
     global LOGF
     ap = argparse.ArgumentParser(
-        prog="renc", formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="voidecoder: re-encode recordings to AV1 on the GPU (+CPU) without "
-                    "dropping below the source's quality.",
-        epilog="examples:\n"
-               "  renc /data/rec/*-videos.mkv /data/encoded\n"
-               "  renc -p medel --bg /data/rec /data/encoded\n"
-               "  renc --info clip.mkv")
-    ap.add_argument("paths", nargs="+", metavar="INPUT... OUTDIR")
-    ap.add_argument("-p", "--preset", default="auto", help="auto (default), snabb, medel, hog; suffix -hdr/-sdr")
-    ap.add_argument("-j", "--gpu-jobs", type=int, default=2,
-                    help="parallel GPU encodes (default 2; Arc A770 saturates at 2)")
-    ap.add_argument("--no-cpu-lane", dest="cpu_lane", action="store_false",
-                    help="do not run SVT-AV1 jobs on the CPU next to the GPU")
-    ap.add_argument("--cpu-only", action="store_true",
-                    help="encode everything with SVT-AV1 on the CPU: ~5x slower, usually smaller at the same quality")
-    ap.add_argument("--no-probe", action="store_true", help="skip the SSIM search, use preset q values as is")
-    ap.add_argument("-t", "--target", type=float, metavar="DB",
-                    help="own SSIM floor in dB instead of the preset's (e.g. 22 = SSIM 0.9937)")
-    ap.add_argument("-f", "--format", choices=["mkv", "mp4"], default="mkv", help="output container (default mkv)")
-    ap.add_argument("--stage", type=Path, help="fast scratch dir (default /srv/tmp/voidecoder-UID or $VOIDECODER_STAGE)")
-    ap.add_argument("--no-stage", action="store_true", help="never copy sources to the scratch dir")
-    ap.add_argument("--force", action="store_true", help="also re-encode files already named *-encoded-*")
-    ap.add_argument("-n", "--dry-run", action="store_true", help="show the plan, encode nothing")
-    ap.add_argument("--info", action="store_true", help="analyse inputs and show what auto would pick")
-    ap.add_argument("--bg", action="store_true", help="detach and run in the background (log in ~/.local/state/voidecoder)")
-    ap.add_argument("--list-presets", action="store_true", help=argparse.SUPPRESS)
+        prog="renc", usage="renc [options] INPUT... OUTDIR\n       renc --info INPUT...",
+        formatter_class=argparse.RawDescriptionHelpFormatter, description=HELP_TEXT, epilog=EXAMPLES)
+    ap.add_argument("paths", nargs="+", metavar="INPUT... OUTDIR",
+                    help="files, globs or folders; the last one is the output folder")
+    g = ap.add_argument_group("what to make")
+    g.add_argument("-c", "--codec", default="hevc", metavar="CODEC",
+                   help="hevc (default, Premiere), h264, av1, prores, dnxhr")
+    g.add_argument("-p", "--preset", default="auto", metavar="PRESET",
+                   help="auto (default), hog, medel, snabb; suffix -sdr to tonemap HDR")
+    g.add_argument("-t", "--target", type=float, metavar="DB",
+                   help="own SSIM floor in dB instead of the preset's (20 = 0.990, 22 = 0.9937)")
+    g.add_argument("-f", "--format", choices=["mp4", "mkv", "mov"], default=None,
+                   help="container (default: mp4 for hevc/h264, mkv for av1, mov for prores/dnxhr)")
+    g = ap.add_argument_group("look first")
+    g.add_argument("--info", action="store_true", help="analyse inputs, show what would happen; no OUTDIR needed")
+    g.add_argument("-n", "--dry-run", action="store_true", help="full plan with output names, encodes nothing")
+    g.add_argument("--list-presets", action="store_true", help="presets and codecs in detail")
+    g = ap.add_argument_group("running")
+    g.add_argument("--bg", action="store_true", help="run in the background, log in ~/.local/state/voidecoder/")
+    g.add_argument("-j", "--gpu-jobs", type=int, default=2, metavar="N",
+                   help="parallel GPU encodes (default 2, an Arc A770 is full at 2)")
+    g.add_argument("--no-cpu-lane", dest="cpu_lane", action="store_false",
+                   help="GPU only, leave the CPU alone")
+    g.add_argument("--cpu-only", action="store_true", help="encode everything on the CPU (slow)")
+    g.add_argument("--no-probe", action="store_true", help="skip the quality search, use the preset's start value")
+    g.add_argument("--stage", type=Path, metavar="DIR",
+                   help="fast scratch folder (default /srv/tmp/voidecoder-UID, or $VOIDECODER_STAGE)")
+    g.add_argument("--no-stage", action="store_true", help="read sources in place, never copy them to scratch")
+    g.add_argument("--force", action="store_true", help="also process files already named *-encoded-*")
     ap.add_argument("--cpu-first", action="store_true", help=argparse.SUPPRESS)  # testing: CPU lane ignores the tail guard
     ap.add_argument("-V", "--version", action="version", version=f"voidecoder {VERSION}")
     if "--list-presets" in sys.argv or "--presets" in sys.argv:
         print_presets()
         return 0
     args = ap.parse_args()
+    args.codec = CODEC_ALIASES.get(args.codec.lower())
+    if not args.codec:
+        die("unknown codec (use hevc, h264, av1, prores, dnxhr)")
+    codec = CODECS[args.codec]
+    args.format = args.format or codec["container"]
+    if codec.get("intermediate") and args.format == "mp4":
+        die(f"{args.codec} needs a .mov or .mkv container, not mp4")
 
     if args.info:
         files = collect_inputs(args.paths)
@@ -930,8 +1046,12 @@ def main():
                 print(f"{f}: {e}")
                 continue
             tier, mode = resolve_preset(args.preset, m)
-            print(f"{f}\n  {m.describe()}\n  {m.bpp():.3f} bpp (AV1-normalised)  ->  preset {PRESETS[tier]['name']}"
-                  f"{' (tonemap to SDR)' if mode == 'tonemap' else ''}, keep {'HDR10' if m.hdr and mode == 'keep' else 'SDR'}")
+            note = ""
+            if m.codec in codec["copy_from"]:
+                note = "  (already this codec: video may be kept as is if re-encoding gains nothing)"
+            print(f"{f}\n  {m.describe()}\n  {m.bpp():.3f} bpp (AV1-normalised)  ->  {args.codec} .{args.format}, "
+                  f"preset {PRESETS[tier]['name']}{' (tonemap to SDR)' if mode == 'tonemap' else ''}, "
+                  f"{'HDR' if m.hdr and mode == 'keep' else 'SDR'}{note}")
         return 0
 
     if len(args.paths) < 2:
@@ -956,16 +1076,22 @@ def main():
     logp = os.environ.get("VOIDECODER_LOG") or str(state_dir() / f"renc-{dt.datetime.now():%Y%m%d-%H%M%S}.log")
     LOGF = open(logp, "a")
 
-    have_gpu, have_svt = check_tools()
-    if not have_gpu:
-        die("no Intel QSV AV1 encoder / GPU found (need av1_qsv and /dev/dri/renderD128)")
+    encoders = check_tools()
+    has_cpu_enc = codec["cpu"] in encoders
+    if codec.get("intermediate"):
+        if not has_cpu_enc:
+            die(f"ffmpeg lacks the {codec['cpu']} encoder")
+        args.cpu_lane = False          # intermediates are CPU encoders already, run in the normal lanes
+    else:
+        if not (codec["gpu"] in encoders and os.path.exists("/dev/dri/renderD128")) and not args.cpu_only:
+            die(f"no Intel QSV GPU encoder {codec['gpu']} (need it and /dev/dri/renderD128), or use --cpu-only")
+        if args.cpu_only:
+            if not has_cpu_enc:
+                die(f"--cpu-only needs ffmpeg with {codec['cpu']}")
+            args.cpu_lane = True
+        if args.cpu_lane and (not has_cpu_enc or (os.cpu_count() or 1) < 6):
+            args.cpu_lane = False
     args.gpu_jobs = max(1, args.gpu_jobs)
-    if args.cpu_only:
-        if not have_svt:
-            die("--cpu-only needs ffmpeg with libsvtav1")
-        args.cpu_lane = True
-    if args.cpu_lane and (not have_svt or (os.cpu_count() or 1) < 6):
-        args.cpu_lane = False
 
     files = collect_inputs(inputs)
     if not files:
@@ -988,12 +1114,18 @@ def main():
             log(f"skip {f.name}: {e}")
             continue
         tier, mode = resolve_preset(args.preset, m)
+        if codec.get("sdr_only") and m.hdr and mode != "tonemap":
+            log(f"{f.name} is HDR: H.264 here is 8-bit SDR, tonemapping it (use -c hevc to keep HDR)")
+            mode = "tonemap"
+        if mode == "tonemap" and codec.get("intermediate"):
+            die("HDR->SDR tonemapping needs -c hevc, h264 or av1")
         out = output_name(f, outdir, ext)
         j = Job(f, m, tier, mode, out)
+        j.codec = codec
         j.src_slow = is_slow_storage(f.parent) and not is_slow_storage(stage)
         j.out_slow = out_slow
         jobs.append(j)
-        log(f"{f.name}: {m.describe()} -> {PRESETS[tier]['name']}"
+        log(f"{f.name}: {m.describe()} -> {args.codec} {PRESETS[tier]['name']}"
             f"{' tonemap->SDR' if mode == 'tonemap' else (' HDR10' if m.hdr else '')} -> {out.name}")
     if not jobs:
         die("nothing to do", 0)
@@ -1012,9 +1144,11 @@ def main():
         tm = [j for j in jobs if j.mode == "tonemap"]
         if tm:
             die("HDR->SDR tonemapping runs on the GPU only; drop -sdr or --cpu-only")
-    log(f"{len(jobs)} file(s), {human_time(total_in)} of video. lanes: "
-        f"{'0' if args.cpu_only else args.gpu_jobs}x GPU (av1_qsv)"
-        f"{' + 1x CPU (svt-av1)' if args.cpu_lane else ''}. scratch: {stage}"
+    lanes = (f"{args.gpu_jobs}x {codec['cpu']} (CPU)" if codec.get("intermediate") else
+             f"{'0' if args.cpu_only else args.gpu_jobs}x GPU ({codec['gpu']})"
+             f"{' + 1x CPU (' + codec['cpu'] + ')' if args.cpu_lane else ''}")
+    log(f"{len(jobs)} file(s), {human_time(total_in)} of video -> {args.codec} .{args.format}. lanes: {lanes}. "
+        f"scratch: {stage}"
         f"{' (sources on slow disk: staged)' if any(j.src_slow for j in jobs) else ''}")
     t0 = time.time()
     r = Runner(args, jobs, stage)

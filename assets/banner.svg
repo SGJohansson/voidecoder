@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="voidecoder - GPU + CPU AV1 re-encoder">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="voidecoder - edit-ready HEVC and AV1 re-encoder">
   <defs>
     <radialGradient id="g" cx="50%" cy="-10%" r="80%">
       <stop offset="0" stop-color="#00ff41" stop-opacity=".10"/>
@@ -37,7 +37,7 @@
     <text class="w" x="66" y="178" fill="#00ff41" filter="url(#glow)">voidecoder</text>
   </g>
   <rect x="70" y="204" width="560" height="2" fill="url(#rule)"/>
-  <text x="70" y="244" font-size="18" fill="#d6dbe0">AV1 re-encoder <tspan fill="#ff3d7f">//</tspan> Intel Arc QSV + SVT-AV1 <tspan fill="#ff3d7f">//</tspan> HDR10 <tspan fill="#ff3d7f">//</tspan> SSIM-guarded quality</text>
+  <text x="70" y="244" font-size="18" fill="#d6dbe0">HEVC for Premiere + AV1 <tspan fill="#ff3d7f">//</tspan> Intel Arc QSV + CPU lane <tspan fill="#ff3d7f">//</tspan> HDR10 <tspan fill="#ff3d7f">//</tspan> SSIM-guarded quality</text>
   <text x="1130" y="276" font-size="12" fill="#7d8894" text-anchor="end">GPU_LANES: 2 // CPU_LANE: AUTO // QUALITY_FLOOR: SOURCE</text>
   <rect width="1200" height="300" fill="url(#scan)"/>
 </svg>

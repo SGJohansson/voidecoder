@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0 - 2026-12-05
+
+- **renctop**: live terminal dashboard (htop / bpytop style) for renc runs. Files with state, progress, fps,
+  speed and ETA, overall ETA, live log; GPU busy / media engines / VRAM / clock / watts / fan without root
+  (RC6, DRM fdinfo, hwmon); CPU per thread, RAM, scratch, disk IO per disk and for renc itself, network.
+  Read-only: open and quit any time. Works from logs for older runs; `--once` and `--ascii` modes
+- renc writes a live status file (`~/.local/state/voidecoder/run-<pid>.json`) every second for renctop,
+  with encoder fps / speed / bytes from ffmpeg's progress output
+- `--bg` points to `renctop`; install.sh links it into `~/.local/bin`
+
 ## 2.0.1 - 2026-12-05
 
 - Error messages show ffmpeg's real error lines instead of libva driver chatter (`libva info: ...`)

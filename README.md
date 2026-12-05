@@ -68,10 +68,35 @@ git clone https://github.com/SGJohansson/voidecoder.git
 cd voidecoder && ./install.sh          # ffmpeg + Intel media driver, links renc into ~/.local/bin
 renc --info recording.mkv              # what would happen, nothing is written
 renc ~/rec/*.mkv ~/encoded             # HEVC .mp4 for Premiere, auto preset
+renc --bg ~/rec ~/encoded && renctop   # run in the background, watch it live
 ```
 
 The **last argument is always the output directory**. Inputs can be files, globs or folders (searched recursively).
 Upgrade later with `git pull` in the checkout.
+
+## renctop: live dashboard
+
+<p align="center"><img src="assets/renctop.png" alt="renctop: live dashboard for voidecoder with files, progress, ETA, GPU, CPU, VRAM, RAM, disk and network meters" width="100%"></p>
+
+`renctop` is a terminal dashboard in the spirit of htop / bpytop, made for renc runs. Open it, look, press `q`,
+open it again later: it only reads, so background jobs never notice.
+
+| Panel | Shows | Source |
+|---|---|---|
+| **renc** | every file: state, lane, length, size, preset, q, progress bar, fps, speed, ETA; totals, overall ETA, output size vs input, live log | renc status file (1 s), older runs from the log |
+| **gpu** | whole-GPU busy, media engines (encode/decode), video-enhance (scaling/tonemap), VRAM, clock, watts, fan | i915 RC6 + DRM fdinfo + hwmon, no root |
+| **cpu** | total and per-thread load with history, clock, temperature, load average | `/proc`, hwmon |
+| **mem** | RAM, swap, scratch disk and `/tmp` fill | `/proc/meminfo`, statfs |
+| **disk** | read/write and utilisation per disk (HDD/SSD marked), plus renc's own IO | `/proc/diskstats`, `/proc/PID/io` |
+| **net** | per-interface down/up with history | `/proc/net/dev` |
+
+Where a counter is missing, the GPU load is estimated from renc's own encode rate and marked `≈`.
+
+```bash
+renctop                 # live, 1 s refresh. q quit, l full log, arrows scroll, +/- refresh, ? help
+renctop --once          # print one frame (handy over plain ssh or in scripts)
+renctop --ascii         # plain ASCII frames for terminals without Unicode
+```
 
 ## Commands, by example
 
@@ -268,7 +293,7 @@ med x265 på CPU:n vid sidan av när det gör batchen snabbare. `-c av1` ger lit
 `-c prores`/`-c dnxhr` mellanformat för tung redigering. Presets: `snabb`, `medel`, `hog` (eller `auto`, standard),
 med `-sdr` för att tonemappa HDR. Kvaliteten mäts mot originalet (SSIM) på provklipp före varje kodning och sjunker
 aldrig under presetens golv. AV1-video kopieras aldrig rakt in i HEVC-utdata. Filer på mekanisk disk mellanlagras på NVMe.
-Kör `renc --bg ...` för bakgrundskörning.
+Kör `renc --bg ...` för bakgrundskörning och `renctop` för att se filer, ETA och GPU/CPU-last live.
 
 ## Roadmap
 

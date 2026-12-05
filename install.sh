@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # voidecoder installer - Debian/Ubuntu with an Intel Arc / Xe GPU.
-# Installs ffmpeg + the Intel media stack and links `renc` into ~/.local/bin.
+# Installs ffmpeg + the Intel media stack and links `renc` and `renctop` into ~/.local/bin.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,9 +23,10 @@ if ! id -nG | grep -qw render; then
 fi
 
 mkdir -p "$HOME/.local/bin"
-chmod +x "$here/renc"
+chmod +x "$here/renc" "$here/renctop"
 ln -sf "$here/renc" "$HOME/.local/bin/renc"
 ln -sf "$here/renc" "$HOME/.local/bin/voidecoder"
+ln -sf "$here/renctop" "$HOME/.local/bin/renctop"
 
 echo ">> checking GPU encoders"
 ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "hevc_qsv|h264_qsv|av1_qsv|libx265|libsvtav1" || {
@@ -34,4 +35,4 @@ LIBVA_DRIVER_NAME=iHD vainfo 2>/dev/null | grep -q "VAProfileAV1Profile0.*EncSli
   && echo ">> GPU AV1 encode: ok" || echo "!! vainfo shows no AV1 encode entrypoint (Arc / Xe2+ needed)"
 
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo ">> add ~/.local/bin to your PATH";; esac
-echo ">> done. try: renc --info some-recording.mkv"
+echo ">> done. try: renc --info some-recording.mkv   (watch runs with: renctop)"

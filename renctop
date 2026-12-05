@@ -25,7 +25,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "voidecoder"
 # Arc A770, two media engines, veryslow HEVC/AV1 at 1440p: ~280 fps together (used for ≈ estimates)
 GPU_REF_PIX_RATE = 280 * 2560 * 1440

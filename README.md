@@ -98,6 +98,9 @@ renctop --once          # print one frame (handy over plain ssh or in scripts)
 renctop --ascii         # plain ASCII frames for terminals without Unicode
 ```
 
+renctop is a single standard-library Python file with reusable meters, graphs and `/proc` / Intel GPU readers.
+[docs/renctop.md](docs/renctop.md) explains its parts and the status file, and how to fork it for other batch jobs.
+
 ## Commands, by example
 
 ```bash

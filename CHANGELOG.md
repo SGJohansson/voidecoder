@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1 - 2026-12-05
+
+- README screenshot of renctop from a real 4-file run, with host, times, file names, paths and interfaces blurred
+- docs/renctop.md: how renctop is built, the status file contract, and how to fork it for other jobs
+
 ## 2.1.0 - 2026-12-05
 
 - **renctop**: live terminal dashboard (htop / bpytop style) for renc runs. Files with state, progress, fps,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.1 - 2026-12-05
+
+- Error messages show ffmpeg's real error lines instead of libva driver chatter (`libva info: ...`)
+- A failed quality-probe encode is retried once on the GPU before falling back to CPU decode
+- ETA is computed from the encode rate over the last minute and hidden for the first 15 s,
+  so it no longer jumps from hours to minutes at the start
+
 ## 2.0.0 - 2026-12-05
 
 Course change: the main job is now making recordings editable in Adobe Premiere (which cannot import AV1).

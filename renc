@@ -26,7 +26,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".mts", ".flv", ".m4v",
               ".3gp", ".mpg", ".mpeg", ".wmv", ".mxf", ".ogv"}
@@ -136,6 +136,13 @@ def dbg(cmd):
         log("$ " + " ".join(f"'{c}'" if (" " in c or ";" in c) else c for c in cmd))
 
 
+def ff_error(text, lines=3):
+    """the meaningful tail of ffmpeg/ffprobe stderr: drop libva/driver chatter, keep the last lines"""
+    keep = [l.strip() for l in (text or "").splitlines()
+            if l.strip() and not l.lstrip().startswith(("libva info", "libva:"))]
+    return " | ".join(keep[-lines:])[-400:] or "no error text from ffmpeg"
+
+
 def run(cmd, **kw):
     dbg(cmd)
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, **kw)
@@ -204,7 +211,7 @@ class Media:
         self.path = path
         r = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)])
         if r.returncode != 0:
-            raise RuntimeError(f"ffprobe failed: {r.stderr.strip()[:200]}")
+            raise RuntimeError(f"ffprobe failed: {ff_error(r.stderr)}")
         j = json.loads(r.stdout)
         fmt = j.get("format", {})
         streams = j.get("streams", [])
@@ -429,6 +436,7 @@ class Job:
         self.staging = False
         self.q = None
         self.started = None
+        self.enc_started, self.samples = 0.0, []
         self.result = ""
         self.swdec = False
         self.codec = CODECS["hevc"]
@@ -478,7 +486,8 @@ class Runner:
 
         def err_reader():
             for line in p.stderr:
-                tail.append(line.rstrip())
+                if not line.startswith("libva"):
+                    tail.append(line.rstrip())
                 del tail[:-40]
         t = threading.Thread(target=err_reader, daemon=True)
         t.start()
@@ -592,7 +601,7 @@ class Runner:
             r = run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-noautorotate", "-ss", f"{ss:.3f}",
                      "-i", str(job.input), "-t", f"{t:.3f}", "-map", "0:V:0", "-c", "copy", str(c)])
             if r.returncode != 0 or not c.exists() or c.stat().st_size == 0:
-                raise RuntimeError("could not cut sample: " + r.stderr.strip()[-200:])
+                raise RuntimeError("could not cut sample: " + ff_error(r.stderr))
             cuts.append((c, t))
         return cuts
 
@@ -608,12 +617,15 @@ class Runner:
                    ["-i", str(cut), "-map", "0:V:0", "-an", "-sn"] + enc + [str(tmp)])
             if kind == "cpu":
                 cmd = ["nice", "-n", "10"] + cmd
-            p = self.popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            _, err = p.communicate()
-            self.forget(p)
+            for attempt in range(2):     # one retry: QSV sessions can fail transiently
+                p = self.popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                _, err = p.communicate()
+                self.forget(p)
+                if p.returncode == 0 or STOP.is_set():
+                    break
             if p.returncode != 0:
                 tmp.unlink(missing_ok=True)
-                raise RuntimeError("probe encode failed: " + err.strip()[-300:])
+                raise RuntimeError(f"probe encode failed at q={q}: " + ff_error(err))
             bits += tmp.stat().st_size * 8
             dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
                              str(tmp)]).stdout.strip() or t)
@@ -741,7 +753,7 @@ class Runner:
                 q, tested = self.probe(job, kind, lane)
             except RuntimeError as e:
                 if kind == "gpu" and not job.swdec:
-                    log(f"GPU decode failed, retrying with CPU decode ({e})", lane)
+                    log(f"GPU decode failed, retrying with CPU decode: {e}", lane)
                     job.swdec = True
                     q, tested = self.probe(job, kind, lane)
                 else:
@@ -792,16 +804,18 @@ class Runner:
         what = "copying video" if copy_video else f"{enc_name}" + ("" if job.q is None else f" q={job.q}")
         log(f"encoding {job.src.name} [{p['name']}{', tonemap HDR->SDR' if job.mode == 'tonemap' else ''}] {what}", lane)
         job.state = "encoding"
+        job.enc_started, job.samples = time.time(), []
         t0 = time.time()
         rc, err = self.ffmpeg_progress(build(job.swdec), job, lane, nice=10 if kind == "cpu" else 0)
         if (rc != 0 and kind == "gpu" and not job.swdec and not copy_video and not c.get("intermediate")
                 and not STOP.is_set()):
-            log(f"GPU decode path failed, retrying with CPU decode: {err[-200:]}", lane)
+            log(f"GPU decode path failed, retrying with CPU decode: {ff_error(err)}", lane)
             job.swdec = True
+            job.progress, job.enc_started, job.samples = 0.0, time.time(), []
             rc, err = self.ffmpeg_progress(build(True), job, lane)
         if rc != 0:
             part.unlink(missing_ok=True)
-            raise RuntimeError(err[-400:] or f"ffmpeg exit {rc}")
+            raise RuntimeError(ff_error(err, 4) if err.strip() else f"ffmpeg exit {rc}")
         el = time.time() - t0
         if not copy_video and el > 5:
             meas = m.work / el
@@ -869,17 +883,34 @@ class Runner:
                     job.staged.unlink(missing_ok=True)
                     job.staged = None
 
+    def eta(self, j):
+        """remaining time from the encode rate over the last minute; nothing during the first
+        15 s, while QSV lookahead and the first GOPs make the rate jump around"""
+        now = time.time()
+        smp = j.samples
+        if not smp or smp[-1][1] != j.progress:
+            smp.append((now, j.progress))
+        while len(smp) > 2 and now - smp[0][0] > 60:
+            smp.pop(0)
+        t0, p0 = smp[0]
+        if now - j.enc_started < 15 or now - t0 < 10 or j.progress <= p0:
+            return 0
+        rate = (j.progress - p0) / (now - t0)
+        return (1 - j.progress) / rate
+
     def reporter(self):
         interval = 10 if sys.stdout.isatty() else 60
         last = 0
         while not STOP.wait(1):
+            for j in self.jobs:
+                if j.state == "encoding":
+                    self.eta(j)      # keep sampling every second for a steady rate
             if time.time() - last < interval:
                 continue
             last = time.time()
             active = [j for j in self.jobs if j.state == "encoding"]
             for j in active:
-                el = time.time() - j.started
-                eta = (el / j.progress - el) if j.progress > 0.01 else 0
+                eta = self.eta(j)
                 log(f"{j.src.name}: {100 * j.progress:.0f}%" + (f", ETA {human_time(eta)}" if eta else ""), j.lane)
 
     def run(self):

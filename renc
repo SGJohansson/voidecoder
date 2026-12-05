@@ -25,9 +25,10 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
-VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".flv", ".m4v"}
+VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".mts", ".flv", ".m4v",
+              ".3gp", ".mpg", ".mpeg", ".wmv", ".mxf", ".ogv"}
 ENCODED_RE = re.compile(r"-encoded-\d{4}\.\d{2}\.\d{2}-\d{4}$")
 
 # ---------------------------------------------------------------------------
@@ -195,6 +196,17 @@ class Media:
             vbr = max(0, tot - audio_bps)
         self.vbitrate = vbr
         self.hdr = self.trc in HDR_TRC
+        self.rotation = 0
+        for sd in v.get("side_data_list", []) or []:
+            if "rotation" in sd:
+                try:
+                    self.rotation = int(float(sd["rotation"]))
+                except (TypeError, ValueError):
+                    pass
+        r_fps = fraction(v.get("r_frame_rate", "0/1"))
+        self.vfr = bool(self.fps and r_fps and abs(r_fps - self.fps) / r_fps > 0.002)
+        dw, dh = (self.height, self.width) if abs(self.rotation) % 180 == 90 else (self.width, self.height)
+        self.portrait = dh > dw
 
     @property
     def pixel_rate(self):
@@ -213,9 +225,18 @@ class Media:
 
     def describe(self):
         rng = "HDR (" + self.trc + ")" if self.hdr else "SDR"
+        extra = []
+        if self.portrait:
+            extra.append("portrait")
+        if self.rotation:
+            extra.append(f"rotated {self.rotation}°")
+        if self.vfr:
+            extra.append("VFR")
+        if self.width % 2 or self.height % 2:
+            extra.append("odd size, 1px crop")
         return (f"{self.codec} {self.width}x{self.height} {self.fps:.3f}fps {self.pix_fmt} "
                 f"{self.vbitrate / 1e6:.1f} Mbit/s {rng} {human_time(self.duration)} "
-                f"{self.n_audio} audio")
+                f"{self.n_audio} audio" + (" [" + ", ".join(extra) + "]" if extra else ""))
 
 
 def auto_tier(m: Media):
@@ -305,26 +326,37 @@ def color_args(m: Media, mode):
     return a
 
 
+def even_crop(m):
+    """4:2:0 needs even dimensions; odd ones (some phones, cropped captures) lose one pixel row/column."""
+    return "crop=trunc(iw/2)*2:trunc(ih/2)*2," if (m.width % 2 or m.height % 2) else ""
+
+
 def video_args(job, lane_kind, q, swdec=False):
-    """input-side + video encoder args (without -i / maps / output)."""
+    """input-side + video encoder args (without -i / maps / output).
+
+    Pixels are never rotated: -noautorotate keeps the frames as stored and the display
+    matrix (phone portrait / rotation tag) is carried over, so players turn it like the original."""
     m, p = job.media, PRESETS[job.tier]
+    crop = even_crop(m)
+    if crop:
+        swdec = True
     gop = str(max(1, round((m.fps or 60) * 5)))
     if lane_kind == "gpu":
         tm = ("vpp_qsv=tonemap=1:format=p010:out_color_matrix=bt709:out_color_primaries=bt709:"
               "out_color_transfer=bt709,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709")
         if swdec:
             pre = ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"]
-            vf = "format=p010le,hwupload=extra_hw_frames=64" + ("," + tm if job.mode == "tonemap" else "")
+            vf = crop + "format=p010le,hwupload=extra_hw_frames=64" + ("," + tm if job.mode == "tonemap" else "")
         else:
             pre = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
             vf = tm if job.mode == "tonemap" else "vpp_qsv=format=p010"
         enc = ["-vf", vf, "-c:v", "av1_qsv", "-preset", p["qsv_preset"], "-global_quality", str(q), "-g", gop]
     else:
         pre = []
-        enc = ["-vf", "format=yuv420p10le", "-c:v", "libsvtav1", "-preset", str(p["svt_preset"]),
+        enc = ["-vf", crop + "format=yuv420p10le", "-c:v", "libsvtav1", "-preset", str(p["svt_preset"]),
                "-crf", str(q), "-g", gop, "-svtav1-params", "tune=1"]
     # never invent or drop frames: keep the source's own timestamps (VFR stays VFR, 90 stays 90)
-    return pre, enc + ["-fps_mode", "passthrough"] + color_args(m, job.mode)
+    return ["-noautorotate"] + pre, enc + ["-fps_mode", "passthrough"] + color_args(m, job.mode)
 
 
 def ssim_db(ssim):
@@ -489,7 +521,7 @@ class Runner:
             rest += sum(x.media.work * (1 - x.progress) for x in self.gpu_active.values())
             gpu_left = rest / gpu_rate
             cpu_need = j.media.work / self.rate("cpu", j.tier) + 60
-            if cpu_need * 1.15 < gpu_left or self.args.cpu_first:
+            if cpu_need * 1.15 < gpu_left or self.args.cpu_first or self.args.cpu_only:
                 self.queue.remove(j)
                 return j
         return None
@@ -509,7 +541,7 @@ class Runner:
         cuts = []
         for i, (ss, t) in enumerate(self.sample_points(job.media)):
             c = self.stage / f"cut-{os.getpid()}-{id(job):x}-{i}.mkv"
-            r = run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.3f}",
+            r = run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-noautorotate", "-ss", f"{ss:.3f}",
                      "-i", str(job.input), "-t", f"{t:.3f}", "-map", "0:V:0", "-c", "copy", str(c)])
             if r.returncode != 0 or not c.exists() or c.stat().st_size == 0:
                 raise RuntimeError("could not cut sample: " + r.stderr.strip()[-200:])
@@ -538,9 +570,10 @@ class Runner:
             dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
                              str(tmp)]).stdout.strip() or t)
             secs += dur
-            cmp_ = ["ffmpeg", "-nostdin", "-hide_banner", "-i", str(tmp), "-i", str(cut), "-lavfi",
+            cmp_ = ["ffmpeg", "-nostdin", "-hide_banner", "-noautorotate", "-i", str(tmp),
+                    "-noautorotate", "-i", str(cut), "-lavfi",
                     "[0:v]settb=1/60,setpts=N,format=yuv420p10le[a];"
-                    "[1:v]settb=1/60,setpts=N,format=yuv420p10le[b];[a][b]ssim=shortest=1",
+                    f"[1:v]{even_crop(job.media)}settb=1/60,setpts=N,format=yuv420p10le[b];[a][b]ssim=shortest=1",
                     "-f", "null", "-"]
             p = self.popen(cmp_, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             _, err = p.communicate()
@@ -555,7 +588,7 @@ class Runner:
     def probe(self, job, kind, lane):
         """Find the most compressed q that still keeps target_db against the source."""
         p = PRESETS[job.tier]
-        target = p["target_db"]
+        target = self.args.target or p["target_db"]
         q0, qmin, qmax = (p["qsv_q"], 1, 51) if kind == "gpu" else (p["svt_crf"], 1, 63)
         slope = 0.5 if kind == "gpu" else 0.3   # dB per q step, refined from measurements
         tested = {}
@@ -577,7 +610,12 @@ class Runner:
                     tested[qc] = (mean, low, kbps)
                     log(f"probe q={qc}: {mean:.2f} dB (worst {low:.2f}), ~{kbps / 1000:.1f} Mbit/s, ceiling check", lane)
                 ceiling = max(v[0] for v in tested.values())
-                eff = round(min(target, ceiling - p["ceiling_margin"]), 2)
+                if ceiling < 15.0:
+                    # SSIM 0.968 even near-lossless is not grain, it is a broken comparison
+                    # (frames out of step, odd stream). Do not trust it: keep the original.
+                    log(f"SSIM ceiling {ceiling:.2f} dB is implausible, measurement not trusted", lane)
+                    return None, tested
+                eff = round(max(target - 4.0, min(target, ceiling - p["ceiling_margin"])), 2)
                 if eff < target:
                     log(f"source caps SSIM at ~{ceiling:.2f} dB (grain/noise): target {target} -> {eff} dB", lane)
                     target = eff
@@ -673,7 +711,7 @@ class Runner:
                               "-metadata", f"encoder_settings=voidecoder {VERSION} {job.tier}/{job.mode} "
                                            f"{'copy' if copy_video else kind + ' q=' + str(job.q)}"]
         if container == "mp4":
-            common_tail += ["-movflags", "+faststart"]
+            common_tail += ["-movflags", "+faststart+use_metadata_tags"]
 
         def build(swdec):
             if copy_video:
@@ -779,7 +817,7 @@ class Runner:
         threads = []
         if any(j.src_slow for j in self.jobs) and not self.args.no_stage:
             threads.append(threading.Thread(target=self.prefetcher, daemon=True))
-        for i in range(self.args.gpu_jobs):
+        for i in range(0 if self.args.cpu_only else self.args.gpu_jobs):
             threads.append(threading.Thread(target=self.lane_loop, args=("gpu", i + 1), daemon=True))
         if self.cpu_lane_enabled:
             threads.append(threading.Thread(target=self.cpu_starter, daemon=True))
@@ -800,7 +838,7 @@ class Runner:
 
     def cpu_starter(self):
         # let the GPU lanes measure their real speed before deciding what the CPU can take
-        for _ in range(20):
+        for _ in range(0 if self.args.cpu_only else 20):
             if STOP.wait(1):
                 return
         self.lane_loop("cpu", 1)
@@ -863,7 +901,11 @@ def main():
                     help="parallel GPU encodes (default 2; Arc A770 saturates at 2)")
     ap.add_argument("--no-cpu-lane", dest="cpu_lane", action="store_false",
                     help="do not run SVT-AV1 jobs on the CPU next to the GPU")
+    ap.add_argument("--cpu-only", action="store_true",
+                    help="encode everything with SVT-AV1 on the CPU: ~5x slower, usually smaller at the same quality")
     ap.add_argument("--no-probe", action="store_true", help="skip the SSIM search, use preset q values as is")
+    ap.add_argument("-t", "--target", type=float, metavar="DB",
+                    help="own SSIM floor in dB instead of the preset's (e.g. 22 = SSIM 0.9937)")
     ap.add_argument("-f", "--format", choices=["mkv", "mp4"], default="mkv", help="output container (default mkv)")
     ap.add_argument("--stage", type=Path, help="fast scratch dir (default /srv/tmp/voidecoder-UID or $VOIDECODER_STAGE)")
     ap.add_argument("--no-stage", action="store_true", help="never copy sources to the scratch dir")
@@ -918,6 +960,10 @@ def main():
     if not have_gpu:
         die("no Intel QSV AV1 encoder / GPU found (need av1_qsv and /dev/dri/renderD128)")
     args.gpu_jobs = max(1, args.gpu_jobs)
+    if args.cpu_only:
+        if not have_svt:
+            die("--cpu-only needs ffmpeg with libsvtav1")
+        args.cpu_lane = True
     if args.cpu_lane and (not have_svt or (os.cpu_count() or 1) < 6):
         args.cpu_lane = False
 
@@ -962,7 +1008,12 @@ def main():
         fcntl.flock(lock_f, fcntl.LOCK_EX)
 
     total_in = sum(j.media.duration for j in jobs)
-    log(f"{len(jobs)} file(s), {human_time(total_in)} of video. lanes: {args.gpu_jobs}x GPU (av1_qsv)"
+    if args.cpu_only:
+        tm = [j for j in jobs if j.mode == "tonemap"]
+        if tm:
+            die("HDR->SDR tonemapping runs on the GPU only; drop -sdr or --cpu-only")
+    log(f"{len(jobs)} file(s), {human_time(total_in)} of video. lanes: "
+        f"{'0' if args.cpu_only else args.gpu_jobs}x GPU (av1_qsv)"
         f"{' + 1x CPU (svt-av1)' if args.cpu_lane else ''}. scratch: {stage}"
         f"{' (sources on slow disk: staged)' if any(j.src_slow for j in jobs) else ''}")
     t0 = time.time()

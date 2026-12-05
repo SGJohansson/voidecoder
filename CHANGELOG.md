@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0 - 2026-12-05
+
+- Phone video: rotation / portrait tags are kept and pixels are never turned (`-noautorotate` everywhere,
+  including the quality probe), VFR timestamps kept, HLG/HDR10 kept
+- Odd frame sizes are cropped by one pixel (4:2:0 needs even sizes) instead of failing
+- More input types: `.mts .3gp .mpg .mpeg .wmv .mxf .ogv`
+- `--info` shows portrait, rotation, VFR and odd-size flags
+- `-t/--target DB` sets your own SSIM floor; `--cpu-only` encodes everything with SVT-AV1
+- Safety: an implausible SSIM ceiling (< 15 dB) is treated as a broken measurement and the original is kept;
+  the grain ceiling can lower a preset's floor by at most 4 dB
+- mp4 output keeps custom metadata tags (location, camera) via `use_metadata_tags`
+- README: command cookbook, source support table, FAQ
+
 ## 1.1.0 - 2026-12-05
 
 - Grainy / noisy sources (film grain, lens effects, high frame rate captures) cap SSIM even at

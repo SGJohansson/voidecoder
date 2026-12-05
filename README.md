@@ -47,14 +47,89 @@ second machine, so your gaming PC stays free.
 ```bash
 git clone https://github.com/SGJohansson/voidecoder.git
 cd voidecoder && ./install.sh          # ffmpeg + Intel media driver, links renc into ~/.local/bin
-
-renc --info recording.mkv              # what auto would do
-renc ~/rec/*.mkv ~/encoded             # encode, auto preset
-renc -p medel --bg ~/rec ~/encoded     # whole folder, in the background
-tail -f ~/.local/state/voidecoder/renc-*.log
+renc --info recording.mkv              # what would happen, nothing is written
+renc ~/rec/*.mkv ~/encoded             # encode with the auto preset
 ```
 
-The last argument is always the output directory. Inputs can be files, globs or folders (searched recursively).
+The **last argument is always the output directory**. Inputs can be files, globs or folders (searched recursively).
+Upgrade later with `git pull` in the checkout.
+
+## Commands, by example
+
+```bash
+# 1. look before you leap
+renc --info ~/rec/clip.mp4                       # codec, fps, HDR, rotation, VFR + what auto picks
+renc -n ~/rec/*.mp4 ~/encoded                    # dry run: full plan and output names, encodes nothing
+renc --list-presets                              # the preset table
+
+# 2. everyday use
+renc ~/rec/*-videos.mkv ~/encoded                # auto preset, GPU x2 + CPU lane
+renc -p medel ~/rec ~/encoded                    # whole folder, balanced preset
+renc -p snabb ~/rec/clip.mp4 ~/encoded           # quick and small
+renc -p hog -f mp4 clip.mkv ~/encoded            # best quality, mp4 container for phones / web
+
+# 3. long batches in the background
+renc --bg -p medel /data/rec /data/encoded
+tail -f ~/.local/state/voidecoder/renc-*.log     # follow progress (ETA per file every minute)
+pkill -f bin/renc                                # stop: encoders end, .part files are cleaned up
+
+# 4. HDR
+renc ~/rec/hdr-clip.mkv ~/encoded                # HDR10 / HLG stays HDR
+renc -p medel-sdr ~/rec/hdr-clip.mkv ~/encoded   # tonemap to SDR (BT.709) on the GPU
+
+# 5. phone video
+renc ~/DCIM/*.mp4 ~/encoded                      # portrait + rotation tags kept, VFR kept, HLG kept
+renc -f mp4 ~/DCIM/*.mp4 ~/encoded               # mp4 keeps location / camera tags for gallery apps
+
+# 6. tuning
+renc -t 20 ~/rec/grainy.mp4 ~/encoded            # own SSIM floor in dB (20 = SSIM 0.990)
+renc --cpu-only ~/rec/clip.mp4 ~/encoded         # SVT-AV1 only: ~5x slower, sometimes smaller
+renc -j 1 --no-cpu-lane ~/rec ~/encoded          # leave the machine mostly free
+renc --no-probe -p snabb ~/rec ~/encoded         # skip the quality search, preset q as is
+renc --stage /mnt/nvme/tmp ~/rec ~/encoded       # other scratch disk (or VOIDECODER_STAGE=...)
+```
+
+### All options
+
+| Option | Meaning |
+|---|---|
+| `-p, --preset P` | `auto` (default), `snabb`, `medel`, `hog`; add `-hdr` / `-sdr` |
+| `-t, --target DB` | own SSIM floor in dB instead of the preset's |
+| `-j, --gpu-jobs N` | parallel GPU encodes, default 2 (an Arc A770 is full at 2) |
+| `--no-cpu-lane` | GPU only |
+| `--cpu-only` | everything on SVT-AV1 (no GPU needed for SDR) |
+| `--no-probe` | skip the SSIM search |
+| `-f, --format F` | `mkv` (default) or `mp4` |
+| `--stage DIR` | scratch directory on fast storage |
+| `--no-stage` | read sources in place |
+| `--bg` | detach, log to `~/.local/state/voidecoder/` |
+| `-n, --dry-run` | show the plan only |
+| `--info` | analyse inputs, no output directory needed |
+| `--list-presets` | show presets |
+| `--force` | also process files already named `*-encoded-*` |
+| `-V, --version` | version |
+
+| Environment | Meaning |
+|---|---|
+| `VOIDECODER_STAGE` | default scratch directory |
+| `VOIDECODER_DEBUG=1` | print every ffmpeg command |
+
+Audio, subtitles (mp4 text subs become SRT in mkv), chapters and metadata are copied as they are.
+Only one renc uses the GPU at a time: a second one waits in line.
+
+## Sources it understands
+
+| Source | What renc does |
+|---|---|
+| AMD ReLive / Adrenalin, OBS, ShadowPlay (AV1, HEVC, H.264) | auto preset from bits per pixel, SSIM search |
+| High frame rate (90, 120, 144, 240 fps) | frame rate and timestamps passed through untouched |
+| Variable frame rate (phones, ReLive's 59.99x fps) | VFR timestamps kept, no duplicated or dropped frames |
+| Phone portrait / rotated video | pixels are not turned; the rotation tag is copied, players show it upright |
+| HDR10 (PQ) / HLG (Pixel, iPhone) | stays HDR with 10-bit, BT.2020 and mastering metadata; Dolby Vision keeps its HLG/HDR10 base layer |
+| 8-bit sources | encoded as 10-bit AV1, which costs nothing and avoids banding |
+| Odd sizes (e.g. 1919x1079) | one pixel row/column cropped, 4:2:0 needs even sizes |
+| `.mkv .mp4 .mov .webm .avi .ts .m2ts .mts .flv .m4v .3gp .mpg .mpeg .wmv .mxf .ogv` | picked up from folders |
+| Broken files (e.g. phone video without `moov` atom) | reported and skipped |
 
 ## Presets
 
@@ -66,6 +141,7 @@ The last argument is always the output directory. Inputs can be files, globs or 
 | `auto` | default | picks one of the above | | | |
 
 \* 1440p60 ReLive gameplay at 25 Mbit/s HEVC on an Arc A770. Menus and slow scenes shrink far more (down to 5%).
+Grainy ReLive AV1 at 40 Mbit/s is already dense: there `hog` and `medel` usually keep the original, `snabb` halves it.
 
 Each preset has an HDR and an SDR form, chosen from the source. Force it with a suffix:
 
@@ -126,26 +202,26 @@ Spel inspelning 2026-11-21 åäö (test).mp4  →  Spel.inspelning.2026-11-21.aa
 
 Files whose name already ends like that are skipped, so running renc twice over a folder is harmless (`--force` overrides).
 
-## Options
+## FAQ
 
-```text
-renc [options] INPUT... OUTDIR
-  -p, --preset P     auto (default), snabb, medel, hog; suffix -hdr / -sdr
-  -j, --gpu-jobs N   parallel GPU encodes (default 2)
-  --no-cpu-lane      GPU only
-  --no-probe         skip the SSIM search, use the preset's starting q
-  -f, --format F     mkv (default) or mp4
-  --stage DIR        scratch directory on fast storage
-  --no-stage         read sources in place
-  --bg               detach, log to ~/.local/state/voidecoder/
-  -n, --dry-run      show the plan only
-  --info             analyse inputs and show the auto choice
-  --list-presets     show presets
-  --force            also process files already named *-encoded-*
-```
+**Why did renc keep the original video ("re-encode would not be smaller")?**
+Hardware recorders at 40+ Mbit/s on grainy game footage are often already close to what any encoder needs to keep
+every grain. renc then refuses to make a bigger or worse file. Try `-p medel` or `-p snabb`, or set your own floor
+with `-t`, and compare the result by eye.
 
-Audio, subtitles, chapters and metadata are copied as they are. Only one renc uses the GPU at a time:
-a second one waits in line.
+**What does "source caps SSIM" mean?**
+Even a near-lossless re-encode of a noisy source loses some grain, so SSIM tops out around 21-23 dB.
+renc measures that ceiling per file and holds the file to the ceiling minus the preset's allowance
+(hög 0.6, medel 1.5, snabb 3 dB), never more than 4 dB under the preset.
+
+**My recording looks HDR but renc says SDR.**
+renc reads what the file says: 8-bit BT.709 is SDR, HDR needs 10-bit and PQ or HLG. A bright, punchy look usually
+comes from the game itself or from playing it with Windows HDR turned on. The output keeps the same tags,
+so it looks the same as the original in the same player.
+
+**Will it change the frame rate?** Never. 60 stays 60, 90 stays 90, variable stays variable.
+
+**Is the original touched?** Never. Nothing is overwritten or deleted.
 
 ## Requirements
 
@@ -165,7 +241,7 @@ behålls originalströmmen orörd. Filer på mekanisk disk mellanlagras på NVMe
 ## Roadmap
 
 - Chunked encoding of a single long file across both GPU engines
-- Optional VMAF/XPSNR metric when ffmpeg is built with it
+- Perceptual metric (VMAF) as an alternative to SSIM, which is harsh on film grain
 - `--delete-source` after a verified encode
 
 ## License
